@@ -1,0 +1,116 @@
+---
+id: 13
+slug: website-report-retry
+status: draft
+branch:
+created: 2026-12-07T10:54:40-08:00
+concluded:
+pr:
+---
+
+# Retry the website login and report download
+
+## Plan
+
+### Goal
+
+The API client retries a request that fails transiently: three attempts, waiting 2 then
+4 seconds, on a 429, a 5xx, or a transport error (`ojs/api/client.py`,
+`_request_with_retry`). The website reports do not. `ojs articles fetch` and
+`ojs reviews fetch` log in through the sign-in form and download one CSV, and a single
+502 or timeout on any of the three requests fails the command. This plan gives the
+report download the same policy as the API client, from one definition.
+
+### Today
+
+- `ojs/website/reports.py`, `download_report`: opens one `httpx.Client` with a 60-second
+  timeout, calls `login` (a GET of the login page for its CSRF token, then a POST of the
+  credentials), then `fetch_report` (a GET of the report URL). Each response goes
+  through `raise_for_status`.
+- An `httpx.HTTPStatusError` or `httpx.TransportError` from any of the three becomes an
+  `HttpError` at once. There is one attempt.
+- `ReportAuthError` is raised when the site answers with the sign-in form or with HTML
+  where a CSV was expected. That is a credentials or session problem, not a transient
+  one.
+- `ojs/website/run.py`, `run_report_fetch` is the only caller, for both reports.
+
+### Decisions
+
+1. **Retry the whole sequence, not one request.** The report GET depends on the session
+   the login made. A retry opens a new client and logs in again, so no attempt runs on a
+   session a failed request may have left half made.
+2. **The same policy as the API client:** the statuses in `RETRY_STATUSES`, transport
+   errors, `MAX_RETRIES` attempts, the growing delay, and an integer `Retry-After`
+   honored up to `MAX_RETRY_AFTER`. The constants are defined once.
+3. **Never retry `ReportAuthError`,** or any status outside `RETRY_STATUSES`. A wrong
+   password comes back as the sign-in form with a 200, so it is never sent twice, and a
+   retry cannot count toward an account lockout.
+4. **Posting the credentials again is safe.** A sign-in that succeeded on the server
+   and failed on the way back made a session nobody holds. The next attempt makes
+   another.
+5. **The 60-second timeout stays.** A report can take longer to build than an API page.
+   The worst case is then three timeouts and two waits, a little over three minutes,
+   and the retry line says so as it happens.
+
+### Changes
+
+#### 1. One retry policy
+
+Add `ojs/retry.py` with the constants (`MAX_RETRIES`, `RETRY_DELAY`, `RETRY_STATUSES`,
+`MAX_RETRY_AFTER`) and one function that runs a callable and retries it on a transient
+`httpx` failure:
+
+```python
+def retry_transient(attempt: Callable[[], T], *, label: str = "") -> T: ...
+```
+
+- It catches `httpx.HTTPStatusError` whose status is in `RETRY_STATUSES` and
+  `httpx.TransportError`, logs the line the API client logs today
+  (`Retry 1/3 after HTTP 502, waiting 2s...`), sleeps, and calls `attempt` again.
+- The last failure, and any other exception, propagates unchanged, so each caller
+  wraps it in its own `HttpError`.
+- `ojs/api/client.py`: `_request_with_retry` is rewritten on it and keeps its
+  signature, its `HttpError`, and its token redaction. The constants stay importable
+  from `ojs.api.client`, where `ojs/api/files.py` and the tests read them.
+
+#### 2. `download_report` retries
+
+- The body of the `try` becomes the attempt: open a client, `login`, `fetch_report`,
+  return the bytes.
+- The existing `except` clauses stay around the retry and turn the last failure into
+  `HttpError` as they do now.
+- `ReportAuthError` is not an `httpx` error, so it passes straight through.
+- The retry line names the step by its path only. The form, the username, and the
+  password are never logged.
+
+#### 3. Tests
+
+In `tests/test_reports.py`, with `time.sleep` replaced as the API client's retry tests
+replace it:
+
+- A 502 on the login page, then success: one retry, the report is written.
+- A 503 on the sign-in POST, then success: the second attempt logs in again from the
+  login page, on a new client.
+- A timeout on the report GET, then success.
+- Three failures: `HttpError` with the last status, and nothing written to `dest`.
+- A sign-in form in answer to the POST: `ReportAuthError` after one attempt, no sleep.
+- A 404 on the report URL: `HttpError` after one attempt.
+- A `Retry-After` header longer than the default delay is honored, up to the cap.
+
+The API client's own retry tests pass unchanged, apart from where they patch `sleep`.
+
+#### 4. Docs
+
+- `README.md`: one sentence where the report commands are described, and the
+  library section's line on `HttpError` ("after any retries").
+- `CHANGELOG.md`, `[Unreleased]`.
+
+### Out of scope
+
+- Reusing a session across commands or caching the session cookie.
+- A configurable policy. The constants stay constants.
+- The API client's behavior, which does not change.
+
+### Order
+
+Step 1 with the API client's tests green, then steps 2 to 4. One branch and one PR.
