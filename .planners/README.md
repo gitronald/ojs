@@ -2,6 +2,8 @@
 
 | # | Plan | Status | Concluded | PR |
 |---|---|---|---|---|
+| 013 | [Retry the website login and report download](plans/013-website-report-retry/plan.md) | draft | — | — |
+| 012 | [Keep the rest of a fetch when view statistics fail, and fetch statistics alone](plans/012-stats-failure-keeps-fetch/plan.md) | draft | — | — |
 | 001 | [Verify last modified date for review-assignment edits](plans/001-verify-modified-date/plan.md) | draft | — | — |
 | 000 | [Investigate submission file binary download](plans/000-submission-file-downloads/plan.md) | draft | — | — |
 | 011 | [Sync tooling with proj-template 0.11.2](plans/011-template-upgrade-3/plan.md) | done | 2026-10-12 20:38 PT | [#49](https://github.com/gitronald/ojs/pull/49) |
