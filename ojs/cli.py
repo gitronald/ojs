@@ -16,7 +16,7 @@ from pathlib import Path
 import typer
 from dotenv import load_dotenv
 
-from ojs import paths
+from ojs import __version__, paths
 from ojs.errors import OjsError, OptionError
 
 
@@ -128,6 +128,27 @@ def _env_quote(value: str) -> str:
     """
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+def _version_callback(value: bool) -> None:
+    """Print `ojs X.Y.Z` on one plain line and exit."""
+    if value:
+        typer.echo(f"ojs {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _root(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show the installed ojs version and exit.",
+    ),
+) -> None:
+    pass
 
 
 @app.command("init")

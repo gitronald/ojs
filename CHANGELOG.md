@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `ojs --version` and `ojs -V` print `ojs <version>` on one plain line and exit, before any other option or command is read.
+
+### Changed
+
+- `ojs.__version__` is read from the installed package's metadata (`0+unknown` without it), not from a literal in the package.
+
 ## [0.11.3] - 2026-11-13
 
 - Sync the development tooling with repotemplates 0.15.0: bump the ruff pre-commit hook to v0.17.3 and relock `ruff` to match, bump the `setup-uv` action to v10.3.3 in both workflows, rename the template stamp table in `pyproject.toml` to `[tool.repotemplates]`, and point the Dependabot config's guide link at the renamed template repo.
