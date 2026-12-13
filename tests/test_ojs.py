@@ -730,11 +730,21 @@ def test_load_sync_state_corrupt_returns_empty(tmp_path):
     }
 
 
-def test_load_sync_state_backfills_stats_last_sync(tmp_path):
-    # A legacy state file written before stats_last_sync existed loads cleanly.
+def test_load_sync_state_backfills_a_missing_stats_last_sync(tmp_path):
+    # A legacy file written before the key existed takes last_sync as the mark.
     path = tmp_path / "sync_state.json"
     path.write_text(
         '{"last_sync": "2026-01-01T00:00:00-07:00", "submission_modified": {}}'
+    )
+    state = load_sync_state(path)
+    assert state["stats_last_sync"] == "2026-01-01T00:00:00-07:00"
+
+
+def test_load_sync_state_keeps_a_null_stats_last_sync(tmp_path):
+    # Present and null means the statistics were never fetched: not backfilled.
+    path = tmp_path / "sync_state.json"
+    path.write_text(
+        '{"last_sync": "2026-01-01T00:00:00-07:00", "stats_last_sync": null}'
     )
     assert load_sync_state(path)["stats_last_sync"] is None
 
@@ -838,11 +848,17 @@ def test_submission_watermark_empty_returns_none():
     assert submission_watermark({"submission_modified": {"1": None}}) is None
 
 
-def test_stats_window_start_from_last_sync_minus_buffer():
-    # Legacy state with no stats_last_sync falls back to last_sync.
-    state = {"last_sync": "2026-05-28T13:09:38-07:00"}
+def test_stats_window_start_from_stats_last_sync_minus_buffer():
+    state = {"stats_last_sync": "2026-05-28T13:09:38-07:00"}
     # Wall-clock date minus the one-day overlap buffer, date-only for dateStart.
     assert stats_window_start(state) == "2026-05-27"
+
+
+def test_stats_window_start_none_when_stats_never_fetched():
+    # last_sync alone does not anchor the window: the history was never pulled.
+    state = {"last_sync": "2026-05-28T13:09:38-07:00", "stats_last_sync": None}
+    assert stats_window_start(state) is None
+    assert stats_window_start({"last_sync": "2026-05-28T13:09:38-07:00"}) is None
 
 
 def test_stats_window_start_prefers_stats_last_sync():

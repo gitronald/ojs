@@ -31,6 +31,7 @@ from ojs.api.sync import (
     build_submission_modified,
     load_sync_state,
     merge_write_json,
+    read_sync_state,
     save_sync_state,
     stats_window_start,
     submission_watermark,
@@ -341,6 +342,13 @@ def run_fetch(
     missed, and the result has ``stats_ok`` False and the failure in
     ``stats_error``. No statistics file is changed. :func:`run_stats` fetches
     the statistics alone.
+
+    ``stats_last_sync`` moves only when the statistics were fetched and
+    ``stats_until`` is not set: a run bounded by ``stats_until`` did not request
+    the days after it, so it leaves the mark for a later run to cover. A null
+    ``stats_last_sync`` means the statistics were never fetched (a first fetch
+    whose statistics failed, were refused, or were left out with ``stats=False``),
+    and the next run that fetches them pulls the timelines from the beginning.
     """
     resolved_base_url, resolved_api_key = _require_credentials(base_url, api_key)
 
@@ -523,7 +531,7 @@ def run_fetch(
                     "(API key may lack stats access)"
                 )
             else:
-                logger.warning(
+                logger.debug(
                     f"View statistics were not fetched ({describe_error(e)}); "
                     "everything else was saved."
                 )
@@ -536,13 +544,16 @@ def run_fetch(
     tracked: int | None = None
     if incremental or full:
         now = datetime.now().astimezone().isoformat()
-        # Advance the stats window anchor only when stats were actually written;
-        # otherwise carry the prior mark forward so a skipped/failed/disabled
-        # stats run does not lose the days it never pulled.
+        # Advance the stats window anchor only when stats were actually written
+        # and not cut off by `stats_until`; otherwise carry the prior mark
+        # forward so a skipped/failed/disabled/bounded stats run does not lose
+        # the days it never pulled.
         new_state = {
             "last_sync": now,
             "stats_last_sync": (
-                now if (stats and stats_ok) else state.get("stats_last_sync")
+                now
+                if (stats and stats_ok and stats_until is None)
+                else state.get("stats_last_sync")
             ),
             "submission_modified": build_submission_modified(merged_subs),
             # Advance the file-metadata watermark only when files were fetched.
@@ -608,8 +619,13 @@ def run_stats(
     holds cumulative totals and is always overwritten.
 
     On success ``stats_last_sync`` is set in the existing sync state and every
-    other key is left as it was. With no state file, none is written. On
-    failure nothing is written and the state is untouched.
+    other key is left as it was, except after a run bounded by ``until``, which
+    does not move the mark (the days after ``until`` were not requested). With
+    no state file, none is written. A state file that exists but cannot be read
+    is left as it is, with a warning, and the fetched statistics are still
+    saved. A null ``stats_last_sync`` (the statistics were never fetched)
+    starts the timelines at the beginning. On failure nothing is written and
+    the state is untouched.
 
     Raises:
         ConfigError: neither the arguments nor the environment supply
@@ -632,7 +648,12 @@ def run_stats(
     api_out_dir = paths.api_dir(out_dir)
     api_out_dir.mkdir(parents=True, exist_ok=True)
     state_path = api_out_dir / SYNC_STATE_FILENAME
-    state = load_sync_state(state_path) if state_path.exists() else None
+    state = read_sync_state(state_path)
+    if state is None and state_path.exists():
+        logger.warning(
+            f"WARNING: the sync state at {state_path} could not be read; "
+            "it is left as it is and the statistics mark is not recorded."
+        )
 
     if since is not None:
         window_start: str | None = since
@@ -651,7 +672,9 @@ def run_stats(
         merge=window_start is not None,
     )
 
-    if state is not None:
+    # A run bounded by `until` leaves the mark: the days after it were not
+    # requested, so the next unbounded run must still pull them.
+    if state is not None and until is None:
         state["stats_last_sync"] = datetime.now().astimezone().isoformat()
         save_sync_state(state_path, state)
         logger.info("Updated the statistics mark in the sync state")
