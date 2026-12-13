@@ -1,6 +1,7 @@
 """Tests for ojs."""
 
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -2573,7 +2574,12 @@ def test_api_fetch_cli_passes_user_detail_options(tmp_path, monkeypatch):
 
     _patch_api_env(tmp_path, monkeypatch)
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(run_mod, "run_fetch", lambda **kw: seen.update(kw))
+
+    def fetch(**kw):
+        seen.update(kw)
+        return SimpleNamespace(stats_error=None)
+
+    monkeypatch.setattr(run_mod, "run_fetch", fetch)
 
     r = CliRunner().invoke(
         cli.app,
@@ -2590,3 +2596,91 @@ def test_api_fetch_cli_passes_user_detail_options(tmp_path, monkeypatch):
     assert r.exit_code == 0, r.output
     assert seen["user_details"] is True
     assert seen["user_roles"] == [4096, 16]
+
+
+@pytest.mark.parametrize(
+    ("error", "warned"),
+    [
+        (HttpError("g", status_code=504, reason="Gateway Time-out"), "HTTP 504"),
+        (HttpError("Request failed: timed out"), "Request failed: timed out"),
+        (HttpError("no", status_code=403, reason="Forbidden"), None),
+        (None, None),
+    ],
+    ids=["server-error", "timeout", "refused", "fetched"],
+)
+def test_api_fetch_cli_warns_when_the_statistics_failed(
+    tmp_path, monkeypatch, error, warned
+):
+    from typer.testing import CliRunner
+
+    from ojs import cli
+    from ojs.api import run as run_mod
+
+    _patch_api_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        run_mod, "run_fetch", lambda **kw: SimpleNamespace(stats_error=error)
+    )
+
+    r = CliRunner().invoke(cli.app, ["api", "fetch"])
+    assert r.exit_code == 0, r.output
+    if warned is None:
+        assert "Warning" not in r.stderr
+    else:
+        assert f"Warning: view statistics were not fetched ({warned}" in r.stderr
+        assert 'everything else was saved. Run "ojs api stats"' in r.stderr
+
+
+def test_api_stats_cli_reaches_run_stats(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from ojs import cli
+    from ojs.api import run as run_mod
+
+    _patch_api_env(tmp_path, monkeypatch)
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(run_mod, "run_stats", lambda **kw: seen.update(kw))
+
+    r = CliRunner().invoke(
+        cli.app,
+        [
+            "api",
+            "stats",
+            "--interval",
+            "month",
+            "--since",
+            "2024-01-01",
+            "--until",
+            "2024-02-01",
+        ],
+    )
+    assert r.exit_code == 0, r.output
+    assert seen == {
+        "interval": "month",
+        "since": "2024-01-01",
+        "until": "2024-02-01",
+        "full": False,
+    }
+
+    r = CliRunner().invoke(cli.app, ["api", "stats", "--full"])
+    assert r.exit_code == 0, r.output
+    assert seen["full"] is True and seen["since"] is None
+
+
+def test_api_stats_cli_reports_an_error(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from ojs import cli
+    from ojs.api import run as run_mod
+
+    _patch_api_env(tmp_path, monkeypatch)
+
+    def failing(**kw):
+        raise HttpError("HTTP 504 Gateway Time-out", status_code=504)
+
+    monkeypatch.setattr(run_mod, "run_stats", failing)
+    r = CliRunner().invoke(cli.app, ["api", "stats"])
+    assert r.exit_code == 1
+    assert "Error: HTTP 504 Gateway Time-out" in r.output
+
+    r = CliRunner().invoke(cli.app, ["api", "stats", "--interval", "week"])
+    assert r.exit_code == 2

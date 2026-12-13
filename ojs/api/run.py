@@ -44,9 +44,11 @@ __all__ = [
     "DownloadResult",
     "FetchResult",
     "NormResult",
+    "StatsResult",
     "run_download",
     "run_fetch",
     "run_norm",
+    "run_stats",
 ]
 
 logger = logging.getLogger(__name__)
@@ -98,11 +100,30 @@ class FetchResult:
     publication_stats: DatasetCount | None = None
     views_timeline: DatasetCount | None = None
     views_timeline_totals: DatasetCount | None = None
-    # False when stats were disabled, or when the API refused them (403/404) and
-    # the run carried the prior stats watermark forward instead of advancing it.
+    # False when stats were disabled, or when their fetch was refused or failed
+    # and the run carried the prior stats watermark forward instead of advancing it.
     stats_ok: bool = False
     sync_state_written: bool = False
     tracked_submissions: int | None = None
+    # The failure that kept the statistics from being fetched, or None. Its
+    # ``status_code`` tells a refusal (403, 404) from a failure (a 5xx, or None
+    # for a timeout or a refused connection). The rest of the fetch was kept.
+    stats_error: HttpError | None = None
+
+
+@dataclass(frozen=True)
+class StatsResult:
+    """What a :func:`run_stats` run pulled and where it landed.
+
+    ``window_start`` is the ``YYYY-MM-DD`` the timelines were fetched from, or
+    ``None`` for a full pull that overwrote them.
+    """
+
+    out_dir: Path
+    publication_stats: DatasetCount
+    views_timeline: DatasetCount
+    views_timeline_totals: DatasetCount
+    window_start: str | None = None
 
 
 @dataclass(frozen=True)
@@ -177,6 +198,20 @@ def _save_dump(
     return items, DatasetCount(len(items), len(items))
 
 
+def _validate_interval(interval: str) -> None:
+    """Raise ``OptionError`` unless ``interval`` is one of :data:`STATS_INTERVALS`.
+
+    The CLI's enum rejects a bad interval before the call, so this guard only
+    ever fires for a direct caller -- who gets a typed error here instead of
+    the API's rejection surfacing as a raw HTTP error mid-fetch.
+    """
+    if interval not in STATS_INTERVALS:
+        choices = ", ".join(STATS_INTERVALS)
+        raise OptionError(
+            f"unknown stats interval {interval!r}; expected one of: {choices}"
+        )
+
+
 def _fetch_stats(
     base_url: str,
     api_key: str,
@@ -193,7 +228,7 @@ def _fetch_stats(
     ``views_timeline_totals``. The files are written only once all three fetches
     returned, so a failure leaves the earlier files as they were. ``merge``
     merges the two timelines into the existing dumps (a windowed pull);
-    otherwise they are overwritten. The totals file is always overwritten.
+    otherwise they are overwritten. ``publication_stats`` is always overwritten.
 
     Raises:
         HttpError: a statistics request failed after its retries.
@@ -297,8 +332,15 @@ def run_fetch(
         OptionError: ``full`` combined with ``incremental``/``since``, a date
             argument that is not ``YYYY-MM-DD``, a ``stats_interval`` outside
             :data:`STATS_INTERVALS`, or ``user_roles`` without ``user_details``.
-        HttpError: an API request failed after retries (a 403/404 on the stats
-            endpoints is skipped instead, leaving ``stats_ok`` False).
+        HttpError: a request for the editorial data failed after retries.
+
+    A failure of the view statistics does not raise. The statistics are fetched
+    last, and when one of their requests is refused (403, 404) or fails after
+    its retries, the editorial dumps are kept, the sync state is saved with the
+    earlier ``stats_last_sync`` so the next fetch pulls the window this one
+    missed, and the result has ``stats_ok`` False and the failure in
+    ``stats_error``. No statistics file is changed. :func:`run_stats` fetches
+    the statistics alone.
     """
     resolved_base_url, resolved_api_key = _require_credentials(base_url, api_key)
 
@@ -317,14 +359,8 @@ def run_fetch(
         if value is not None:
             _validate_date(flag, value)
 
-    # The CLI's enum rejects a bad interval before the call, so this guard only
-    # ever fires for a direct caller -- who gets a typed error here instead of
-    # the API's rejection surfacing as a raw HTTP error mid-fetch.
-    if stats and stats_interval not in STATS_INTERVALS:
-        choices = ", ".join(STATS_INTERVALS)
-        raise OptionError(
-            f"unknown stats interval {stats_interval!r}; expected one of: {choices}"
-        )
+    if stats:
+        _validate_interval(stats_interval)
 
     api_out_dir = paths.api_dir(out_dir)
     api_out_dir.mkdir(parents=True, exist_ok=True)
@@ -456,6 +492,7 @@ def run_fetch(
     # Tracks whether the stats block fully succeeded, so the rolling stats window
     # only advances when stats were actually written (see watermark block below).
     stats_ok = False
+    stats_error: HttpError | None = None
     pub_stats_count: DatasetCount | None = None
     timeline_count: DatasetCount | None = None
     totals_count: DatasetCount | None = None
@@ -477,18 +514,25 @@ def run_fetch(
                 merge=do_incremental,
             )
         except HttpError as e:
+            # Either way the editorial data above is kept and the stats window
+            # stays where it was, so the next fetch pulls what this one missed.
+            stats_error = e
             if e.status_code in client.SKIP_STATUSES:
                 logger.info(
                     f"  Skipping stats: {e.status_code} {e.reason} "
                     "(API key may lack stats access)"
                 )
             else:
-                raise
+                logger.warning(
+                    f"View statistics were not fetched ({describe_error(e)}); "
+                    "everything else was saved."
+                )
         else:
             stats_ok = True
 
-    # Advance sync state only after every fetch above succeeded, so a failed run
-    # never moves the watermark. `full` rewrites (resets) it from scratch.
+    # Advance sync state only after every editorial fetch above succeeded, so a
+    # failed run never moves the watermark. A statistics failure is not one: it
+    # leaves only `stats_last_sync` behind. `full` rewrites (resets) the state.
     tracked: int | None = None
     if incremental or full:
         now = datetime.now().astimezone().isoformat()
@@ -529,6 +573,97 @@ def run_fetch(
         stats_ok=stats_ok,
         sync_state_written=incremental or full,
         tracked_submissions=tracked,
+        stats_error=stats_error,
+    )
+
+
+def describe_error(error: HttpError) -> str:
+    """``HTTP 504 Gateway Time-out`` for a status, else the error's own message."""
+    if error.status_code is None:
+        return str(error)
+    return f"HTTP {error.status_code} {error.reason}".rstrip()
+
+
+def run_stats(
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    out_dir: Path | str | None = None,
+    interval: str = "day",
+    since: str | None = None,
+    until: str | None = None,
+    full: bool = False,
+) -> StatsResult:
+    """Fetch the view statistics alone and save raw JSON.
+
+    Fetches the three statistics datasets :func:`run_fetch` fetches last
+    (``publication_stats``, ``views_timeline``, ``views_timeline_totals``) and
+    nothing else, for a fetch whose statistics failed or were left out.
+
+    The timeline window starts at ``since`` when given; else, unless ``full``,
+    at the rolling window the sync state gives
+    (:func:`~ojs.api.sync.stats_window_start`); else at the beginning. A
+    windowed fetch merges into the two timeline files by the keys ``run_fetch``
+    uses, and one from the beginning overwrites them. ``publication_stats``
+    holds cumulative totals and is always overwritten.
+
+    On success ``stats_last_sync`` is set in the existing sync state and every
+    other key is left as it was. With no state file, none is written. On
+    failure nothing is written and the state is untouched.
+
+    Raises:
+        ConfigError: neither the arguments nor the environment supply
+            ``base_url``/``api_key``.
+        OptionError: ``full`` combined with ``since``, a date argument that is
+            not ``YYYY-MM-DD``, or an ``interval`` outside
+            :data:`STATS_INTERVALS`.
+        HttpError: a statistics request failed after retries. A 403 or 404 is
+            raised too, since statistics are all that was asked for.
+    """
+    resolved_base_url, resolved_api_key = _require_credentials(base_url, api_key)
+
+    if full and since is not None:
+        raise OptionError("--full cannot be combined with --since")
+    for flag, value in (("--since", since), ("--until", until)):
+        if value is not None:
+            _validate_date(flag, value)
+    _validate_interval(interval)
+
+    api_out_dir = paths.api_dir(out_dir)
+    api_out_dir.mkdir(parents=True, exist_ok=True)
+    state_path = api_out_dir / SYNC_STATE_FILENAME
+    state = load_sync_state(state_path) if state_path.exists() else None
+
+    if since is not None:
+        window_start: str | None = since
+    elif state is not None and not full:
+        window_start = stats_window_start(state)
+    else:
+        window_start = None
+
+    pub_stats_count, timeline_count, totals_count = _fetch_stats(
+        resolved_base_url,
+        resolved_api_key,
+        api_out_dir,
+        interval=interval,
+        date_start=window_start,
+        date_end=until,
+        merge=window_start is not None,
+    )
+
+    if state is not None:
+        state["stats_last_sync"] = datetime.now().astimezone().isoformat()
+        save_sync_state(state_path, state)
+        logger.info("Updated the statistics mark in the sync state")
+
+    logger.info(f"\nView statistics saved to {api_out_dir}/")
+
+    return StatsResult(
+        out_dir=api_out_dir,
+        publication_stats=pub_stats_count,
+        views_timeline=timeline_count,
+        views_timeline_totals=totals_count,
+        window_start=window_start,
     )
 
 
