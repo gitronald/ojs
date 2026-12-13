@@ -1,8 +1,8 @@
 ---
 id: 12
 slug: stats-failure-keeps-fetch
-status: draft
-branch:
+status: active
+branch: feature/012-stats-failure-keeps-fetch
 created: 2026-12-07T10:54:39-08:00
 concluded:
 pr:
@@ -145,3 +145,11 @@ In `tests/test_run.py`, with the fake client the fetch tests already use:
 
 Steps 1 to 5 in order, one branch and one PR. Step 1 lands as its own commit so the
 behavior change in step 2 is a small diff.
+
+## Log
+
+- **2026-12-13T12:43:20-08:00** — Activated.
+  - Branch: `feature/012-stats-failure-keeps-fetch`
+  - Base: `dev` at `ec654da`
+  - Worktree: `.worktrees/012-stats-failure-keeps-fetch`
+  - PR: pending
