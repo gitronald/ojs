@@ -154,3 +154,9 @@ behavior change in step 2 is a small diff.
   - Worktree: `.worktrees/012-stats-failure-keeps-fetch`
   - PR: pending
 - **2026-12-13T12:47:57-08:00** — PR opened: https://github.com/gitronald/ojs/pull/69
+- **2026-12-13T12:48:08-08:00** — Implemented steps 1 to 5. `run_fetch` now returns a statistics failure on `FetchResult.stats_error` (a 403 or 404 included) and keeps the editorial fetch; `ojs api fetch` prints the warning to stderr and exits 0; `run_stats` and `ojs api stats` fetch the statistics alone. Step 1 is its own commit.
+
+  - One departure from the plan's wording: the plan says the totals file is always overwritten. The existing fetch merges `views_timeline_totals` in a windowed pull, by `(interval, date, kind)`, and overwrites only `publication_stats` (cumulative totals). `run_stats` uses the same helper, so it does the same: a windowed pull merges both timelines and overwrites `publication_stats`.
+  - `run_stats` validates `since`, `until`, and `interval` as `run_fetch` does, and refuses `full` with `since`.
+  - The sync state is written by an `--incremental` or `--full` fetch only, as before; a plain fetch whose statistics fail writes no state, and `run_stats` with no state file fetches from the beginning and writes none.
+  - Checks: ruff, ruff format, and pyrefly pass; 287 tests pass (95% coverage). All tests use the stubbed client. Nothing was run against a live OJS site.
