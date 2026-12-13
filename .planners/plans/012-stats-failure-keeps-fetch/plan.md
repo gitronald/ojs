@@ -1,7 +1,7 @@
 ---
 id: 12
 slug: stats-failure-keeps-fetch
-status: active
+status: implemented
 branch: feature/012-stats-failure-keeps-fetch
 created: 2026-12-07T10:54:39-08:00
 concluded:
@@ -160,3 +160,4 @@ behavior change in step 2 is a small diff.
   - `run_stats` validates `since`, `until`, and `interval` as `run_fetch` does, and refuses `full` with `since`.
   - The sync state is written by an `--incremental` or `--full` fetch only, as before; a plain fetch whose statistics fail writes no state, and `run_stats` with no state file fetches from the beginning and writes none.
   - Checks: ruff, ruff format, and pyrefly pass; 287 tests pass (95% coverage). All tests use the stubbed client. Nothing was run against a live OJS site.
+- **2026-12-13T12:48:18-08:00** — Implemented: 5 commits ahead of `dev`.
