@@ -5,7 +5,7 @@ status: active
 branch: feature/013-website-report-retry
 created: 2026-12-07T10:54:40-08:00
 concluded:
-pr:
+pr: https://github.com/gitronald/ojs/pull/70
 ---
 
 # Retry the website login and report download
@@ -122,3 +122,4 @@ Step 1 with the API client's tests green, then steps 2 to 4. One branch and one 
   - Base: `dev` at `0644c18`
   - Worktree: `.worktrees/013-website-report-retry`
   - PR: pending
+- **2026-12-13T12:51:08-08:00** — PR opened: https://github.com/gitronald/ojs/pull/70
