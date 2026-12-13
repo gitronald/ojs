@@ -2,29 +2,28 @@
 
 import logging
 import re
-import time
 from typing import Any, Protocol
 
 import httpx
 
 from ojs.errors import HttpError
+from ojs.retry import MAX_RETRIES as MAX_RETRIES
+from ojs.retry import MAX_RETRY_AFTER as MAX_RETRY_AFTER
+from ojs.retry import RETRY_DELAY as RETRY_DELAY
+from ojs.retry import RETRY_STATUSES as RETRY_STATUSES
+from ojs.retry import retry_transient
 
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 100
-MAX_RETRIES = 3
-RETRY_DELAY = 2
 
 # HTTP statuses that mean "this resource isn't available to us" rather than a
 # real failure: the key lacks permission (403) or the resource is gone (404).
 # Callers skip the affected item and keep going instead of aborting the run.
 SKIP_STATUSES = (403, 404)
 
-# HTTP statuses worth retrying: rate limiting and transient server/gateway
-# failures (a restart or deploy mid-run). Anything else fails fast.
-RETRY_STATUSES = (429, 500, 502, 503, 504)
-# Upper bound on an honored `Retry-After`, so one header cannot stall a run.
-MAX_RETRY_AFTER = 60
+# The retry policy (MAX_RETRIES, RETRY_DELAY, RETRY_STATUSES, MAX_RETRY_AFTER)
+# is defined in ojs.retry and imported above, so it stays importable from here.
 
 
 def _is_unchanged(sub: dict[str, Any], known: dict[int, str]) -> bool:
@@ -80,12 +79,6 @@ def _redact_token(text: str) -> str:
     return re.sub(r"(apiToken=)[^&\s'\")]+", r"\1[REDACTED]", text)
 
 
-def _retry_after(response: httpx.Response) -> int | None:
-    """The server's ``Retry-After`` delay in seconds, when given as an integer."""
-    value = response.headers.get("Retry-After", "")
-    return int(value) if value.isdigit() else None
-
-
 def _request_with_retry(
     client: _HttpClient, url: str, params: dict[str, Any]
 ) -> _Response:
@@ -94,41 +87,29 @@ def _request_with_retry(
     Transport errors (timeouts, refused connections) and the transient statuses
     in :data:`RETRY_STATUSES` (rate limiting, gateway/server hiccups) are retried
     with a growing delay, honoring an integer ``Retry-After`` up to
-    :data:`MAX_RETRY_AFTER` seconds. Any other status,
-    or a failure that outlasts the retries, raises :class:`~ojs.errors.HttpError`
-    -- an ``OjsError``, so the CLI reports it instead of a traceback. Its message
-    has the ``apiToken`` query value redacted (httpx echoes the full URL), and
-    its ``status_code`` lets callers skip 403/404 per item.
+    :data:`MAX_RETRY_AFTER` seconds (:func:`ojs.retry.retry_transient`). Any other
+    status, or a failure that outlasts the retries, raises
+    :class:`~ojs.errors.HttpError` -- an ``OjsError``, so the CLI reports it
+    instead of a traceback. Its message has the ``apiToken`` query value
+    redacted (httpx echoes the full URL), and its ``status_code`` lets callers
+    skip 403/404 per item.
     """
-    for attempt in range(MAX_RETRIES):
-        last = attempt == MAX_RETRIES - 1
-        delay = RETRY_DELAY * (attempt + 1)
-        try:
-            response = client.get(url, params=params)
-            response.raise_for_status()
-            return response
-        except httpx.HTTPStatusError as e:
-            status = e.response.status_code
-            if status not in RETRY_STATUSES or last:
-                raise HttpError(
-                    _redact_token(str(e)),
-                    status_code=status,
-                    reason=e.response.reason_phrase,
-                ) from None
-            server_delay = min(_retry_after(e.response) or 0, MAX_RETRY_AFTER)
-            delay = max(delay, server_delay)
-            cause = f"HTTP {status}"
-        except httpx.TransportError as e:
-            if last:
-                raise HttpError(
-                    _redact_token(f"{e.__class__.__name__}: {e} ({url})")
-                ) from None
-            cause = e.__class__.__name__
-        logger.info(
-            f"    Retry {attempt + 1}/{MAX_RETRIES} after {cause}, waiting {delay}s..."
-        )
-        time.sleep(delay)
-    raise RuntimeError("unreachable")
+
+    def attempt() -> _Response:
+        response = client.get(url, params=params)
+        response.raise_for_status()
+        return response
+
+    try:
+        return retry_transient(attempt)
+    except httpx.HTTPStatusError as e:
+        raise HttpError(
+            _redact_token(str(e)),
+            status_code=e.response.status_code,
+            reason=e.response.reason_phrase,
+        ) from None
+    except httpx.TransportError as e:
+        raise HttpError(_redact_token(f"{e.__class__.__name__}: {e} ({url})")) from None
 
 
 def _unwrap_items(data: Any, url: str) -> tuple[list[dict[str, Any]], int | None]:

@@ -2144,10 +2144,11 @@ def test_request_with_retry_does_not_retry_a_client_error():
 
 
 def test_request_with_retry_honors_retry_after(monkeypatch):
+    from ojs import retry
     from ojs.api import client as client_mod
 
     sleeps: list[float] = []
-    monkeypatch.setattr(client_mod.time, "sleep", sleeps.append)
+    monkeypatch.setattr(retry.time, "sleep", sleeps.append)
 
     class _RateLimited:
         calls = 0
@@ -2166,7 +2167,7 @@ def test_request_with_retry_honors_retry_after(monkeypatch):
     assert sleeps == [30]
 
     # An absurd header is capped rather than stalling the run.
-    monkeypatch.setattr(client_mod, "MAX_RETRY_AFTER", 10)
+    monkeypatch.setattr(retry, "MAX_RETRY_AFTER", 10)
     sleeps.clear()
     client_mod._request_with_retry(_RateLimited(), "http://base/x", {})
     assert sleeps == [10]
