@@ -383,9 +383,11 @@ def api_stats(
 
     For a fetch whose statistics failed or were left out (`--no-stats`). With a
     sync state, the timelines are fetched from the rolling window it gives and
-    merged into the existing files; with none, or with `--full`, they are
-    fetched from the beginning and overwritten. The editorial data is not
-    touched.
+    merged into the existing files; with none, or with `--full`, or when the
+    state says the statistics were never fetched, they are fetched from the
+    beginning and overwritten. A successful run moves the statistics mark in
+    the sync state, except a run with `--until`, which does not move it. The
+    editorial data is not touched.
     """
     from ojs.api import run
 
