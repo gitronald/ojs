@@ -331,10 +331,10 @@ def api_fetch(
     one-time `ojs api fetch --full` after upgrading to rewrite
     `views_timeline.json` / `views_timeline_totals.json` cleanly.
     """
-    from ojs.api import run
+    from ojs.api import client, run
 
     try:
-        run.run_fetch(
+        result = run.run_fetch(
             stats=stats,
             files=files,
             stats_interval=stats_interval.value,
@@ -345,6 +345,58 @@ def api_fetch(
             full=full,
             user_details=user_details,
             user_roles=user_roles,
+        )
+    except OjsError as e:
+        raise _fail(e) from e
+    error = result.stats_error
+    if error is not None and error.status_code not in client.SKIP_STATUSES:
+        # The editorial data is saved and the exit is 0, as for a refused (403,
+        # 404) statistics fetch: the next fetch pulls the window this one missed.
+        typer.echo(
+            f"Warning: view statistics were not fetched ({run.describe_error(error)}); "
+            'everything else was saved. Run "ojs api stats" to fetch them.',
+            err=True,
+        )
+
+
+@api_app.command("stats")
+def api_stats(
+    interval: StatsInterval = typer.Option(
+        StatsInterval.day, "--interval", help="Timeline granularity."
+    ),
+    since: str = typer.Option(
+        None,
+        "--since",
+        help="Fetch the timelines from this date (YYYY-MM-DD), in place of the "
+        "window the sync state gives.",
+    ),
+    until: str = typer.Option(
+        None, "--until", help="dateEnd filter for the timelines (YYYY-MM-DD)."
+    ),
+    full: bool = typer.Option(
+        False,
+        "--full",
+        help="Fetch the timelines from the beginning and overwrite them.",
+    ),
+) -> None:
+    """Fetch the view statistics alone and save raw JSON.
+
+    For a fetch whose statistics failed or were left out (`--no-stats`). With a
+    sync state, the timelines are fetched from the rolling window it gives and
+    merged into the existing files; with none, or with `--full`, or when the
+    state says the statistics were never fetched, they are fetched from the
+    beginning and overwritten. A successful run moves the statistics mark in
+    the sync state, except a run with `--until`, which does not move it. The
+    editorial data is not touched.
+    """
+    from ojs.api import run
+
+    try:
+        run.run_stats(
+            interval=interval.value,
+            since=since,
+            until=until,
+            full=full,
         )
     except OjsError as e:
         raise _fail(e) from e

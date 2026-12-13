@@ -9,12 +9,13 @@ made possible.
 import json
 import logging
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from ojs import paths
 from ojs.api import run as api_run
-from ojs.errors import ConfigError, MissingDataError, OptionError
+from ojs.errors import ConfigError, HttpError, MissingDataError, OptionError
 from ojs.website import run as web_run
 
 # --- Path resolution ----------------------------------------------------------
@@ -1096,26 +1097,124 @@ def test_run_fetch_incremental_files_backfills_never_fetched_submissions(
     assert set(state["files_modified"]) == {"1", "2"}
 
 
-def test_run_fetch_stats_server_error_propagates_and_keeps_state(
-    tmp_path, fake_client, monkeypatch
-):
+STATS_FILES = ("publication_stats", "views_timeline", "views_timeline_totals")
+
+
+def _break_stats(monkeypatch, error, *, at="fetch_view_timelines"):
+    """Make one statistics request raise ``error``, as after its retries."""
     from ojs.api import client as client_mod
-    from ojs.errors import HttpError
 
     def broken(*a, **k):
-        raise HttpError("server error", status_code=500, reason="Server Error")
+        raise error
 
-    monkeypatch.setattr(client_mod, "fetch_publication_stats", broken)
-    with pytest.raises(HttpError):
-        api_run.run_fetch(
-            base_url="http://base",
-            api_key="key",
-            out_dir=tmp_path,
-            stats=True,
-            incremental=True,
-        )
-    # A failed run never writes (or advances) the sync state.
-    assert not (tmp_path / "sync_state.json").exists()
+    monkeypatch.setattr(client_mod, at, broken)
+
+
+def _stats_bytes(folder):
+    return {
+        name: (folder / f"{name}.json").read_bytes()
+        for name in STATS_FILES
+        if (folder / f"{name}.json").exists()
+    }
+
+
+def _fetch(tmp_path, **kwargs):
+    return api_run.run_fetch(
+        base_url="http://base",
+        api_key="key",
+        out_dir=tmp_path,
+        stats=True,
+        incremental=True,
+        **kwargs,
+    )
+
+
+def _state(tmp_path):
+    return json.loads((tmp_path / "sync_state.json").read_text())
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        HttpError("gateway", status_code=504, reason="Gateway Time-out"),
+        HttpError("Request failed: timed out"),
+    ],
+    ids=["server-error", "timeout"],
+)
+def test_run_fetch_stats_failure_keeps_the_editorial_fetch(
+    tmp_path, fake_client, fake_stats, monkeypatch, error
+):
+    _fetch(tmp_path)
+    before = _state(tmp_path)
+    stats_before = _stats_bytes(tmp_path)
+    assert set(stats_before) == set(STATS_FILES)
+
+    # The server gains a submission, then the statistics fail on the next run.
+    fake_client[3] = {
+        "id": 3,
+        "dateLastActivity": "2030-01-01 00:00:00",
+        "publications": [{"id": 33}],
+    }
+    _break_stats(monkeypatch, error)
+    result = _fetch(tmp_path)
+
+    assert result.stats_ok is False
+    assert result.stats_error is error
+    assert result.publication_stats is None
+    # The editorial dumps were written and the editorial mark moved.
+    ids = {s["id"] for s in json.loads((tmp_path / "submissions.json").read_text())}
+    assert ids == {1, 2, 3}
+    after = _state(tmp_path)
+    assert after["last_sync"] > before["last_sync"]
+    assert "3" in after["submission_modified"]
+    # The statistics mark and files are as the last good run left them.
+    assert after["stats_last_sync"] == before["stats_last_sync"]
+    assert _stats_bytes(tmp_path) == stats_before
+
+
+def test_run_fetch_after_a_stats_failure_pulls_the_missed_window(
+    tmp_path, fake_client, fake_stats, monkeypatch
+):
+    from ojs.api import client as client_mod
+    from ojs.api.sync import stats_window_start
+
+    _fetch(tmp_path)
+    good = _state(tmp_path)
+    _break_stats(monkeypatch, HttpError("gateway", status_code=502, reason="Bad"))
+    _fetch(tmp_path)
+
+    seen: dict[str, Any] = {}
+
+    def timelines(*a, interval="day", **k):
+        seen.update(k)
+        return []
+
+    monkeypatch.setattr(client_mod, "fetch_view_timelines", timelines)
+    result = _fetch(tmp_path)
+
+    assert result.stats_ok is True
+    assert result.stats_error is None
+    assert seen["date_start"] == stats_window_start(
+        {"stats_last_sync": good["stats_last_sync"]}
+    )
+    assert _state(tmp_path)["stats_last_sync"] > good["stats_last_sync"]
+
+
+def test_run_fetch_stats_failure_on_a_first_run_writes_the_state(
+    tmp_path, fake_client, monkeypatch, caplog
+):
+    error = HttpError("gateway", status_code=504, reason="Gateway Time-out")
+    _break_stats(monkeypatch, error, at="fetch_publication_stats")
+    with caplog.at_level("DEBUG", logger="ojs"):
+        result = _fetch(tmp_path)
+
+    assert result.stats_error is error
+    assert result.sync_state_written is True
+    state = _state(tmp_path)
+    assert state["last_sync"]
+    assert not state.get("stats_last_sync")
+    assert _stats_bytes(tmp_path) == {}
+    assert "HTTP 504 Gateway Time-out" in caplog.text
 
 
 def test_run_fetch_stats_forbidden_is_skipped(tmp_path, fake_client, monkeypatch):
@@ -1132,6 +1231,141 @@ def test_run_fetch_stats_forbidden_is_skipped(tmp_path, fake_client, monkeypatch
     assert result.stats_ok is False
     assert result.publication_stats is None
     assert not (tmp_path / "publication_stats.json").exists()
+    # The refusal is on the result, told from a failure by its status.
+    assert result.stats_error is not None
+    assert result.stats_error.status_code == 404
+
+
+def _stats(tmp_path, **kwargs):
+    return api_run.run_stats(
+        base_url="http://base", api_key="key", out_dir=tmp_path, **kwargs
+    )
+
+
+def _record_timeline_calls(monkeypatch):
+    """Record the keyword arguments of each timeline request."""
+    from ojs.api import client as client_mod
+
+    calls: dict[str, dict[str, Any]] = {}
+
+    def timelines(*a, interval="day", **k):
+        calls["timelines"] = k
+        return [
+            {"_submission_id": 11, "interval": interval, "date": "2024-01-03"},
+        ]
+
+    def totals(*a, interval="day", **k):
+        calls["totals"] = k
+        return [{"interval": interval, "date": "2024-01-03"}]
+
+    monkeypatch.setattr(client_mod, "fetch_view_timelines", timelines)
+    monkeypatch.setattr(client_mod, "fetch_view_timeline_totals", totals)
+    return calls
+
+
+def test_run_stats_writes_the_files_and_moves_only_the_stats_mark(
+    tmp_path, fake_client, fake_stats, monkeypatch
+):
+    from ojs.api import client as client_mod
+    from ojs.api.sync import stats_window_start
+
+    _fetch(tmp_path)
+    before = _state(tmp_path)
+    submissions = (tmp_path / "submissions.json").read_bytes()
+
+    def editorial(*a, **k):
+        raise AssertionError("run_stats fetched editorial data")
+
+    for name in ("fetch_submissions", "fetch_submissions_extended", "fetch_users"):
+        monkeypatch.setattr(client_mod, name, editorial)
+    calls = _record_timeline_calls(monkeypatch)
+    result = _stats(tmp_path)
+
+    window = stats_window_start(before)
+    assert result.window_start == window
+    assert result.out_dir == tmp_path
+    assert calls["timelines"]["date_start"] == window
+    assert calls["timelines"]["date_end"] is None
+    # A windowed pull merges into both timelines, as a fetch does, and
+    # overwrites the cumulative publication stats.
+    assert result.publication_stats == api_run.DatasetCount(1, 1)
+    assert result.views_timeline == api_run.DatasetCount(1, 3)
+    assert result.views_timeline_totals == api_run.DatasetCount(1, 2)
+    assert len(json.loads((tmp_path / "views_timeline.json").read_text())) == 3
+    after = _state(tmp_path)
+    assert after["stats_last_sync"] > before["stats_last_sync"]
+    assert {k: v for k, v in after.items() if k != "stats_last_sync"} == {
+        k: v for k, v in before.items() if k != "stats_last_sync"
+    }
+    assert (tmp_path / "submissions.json").read_bytes() == submissions
+
+
+def test_run_stats_since_and_full_choose_the_window(
+    tmp_path, fake_client, fake_stats, monkeypatch
+):
+    _fetch(tmp_path)
+    calls = _record_timeline_calls(monkeypatch)
+
+    result = _stats(tmp_path, since="2023-12-25", interval="month")
+    assert result.window_start == "2023-12-25"
+    assert calls["timelines"]["date_start"] == "2023-12-25"
+    assert len(json.loads((tmp_path / "views_timeline.json").read_text())) == 3
+
+    result = _stats(tmp_path, full=True)
+    assert result.window_start is None
+    assert calls["timelines"]["date_start"] is None
+    # A pull from the beginning overwrites the timeline.
+    assert result.views_timeline == api_run.DatasetCount(1, 1)
+    assert len(json.loads((tmp_path / "views_timeline.json").read_text())) == 1
+
+
+def test_run_stats_without_a_sync_state_pulls_everything_and_writes_none(
+    tmp_path, fake_stats
+):
+    result = _stats(tmp_path)
+    assert result.window_start is None
+    assert set(_stats_bytes(tmp_path)) == set(STATS_FILES)
+    assert not (tmp_path / "sync_state.json").exists()
+
+
+@pytest.mark.parametrize("status", [404, 504, None])
+def test_run_stats_failure_raises_and_writes_nothing(
+    tmp_path, fake_client, fake_stats, monkeypatch, status
+):
+    _fetch(tmp_path)
+    before = (tmp_path / "sync_state.json").read_bytes()
+    stats_before = _stats_bytes(tmp_path)
+
+    error = HttpError("no", status_code=status, reason="No")
+    _break_stats(monkeypatch, error, at="fetch_view_timeline_totals")
+    with pytest.raises(HttpError) as raised:
+        _stats(tmp_path)
+
+    assert raised.value is error
+    assert (tmp_path / "sync_state.json").read_bytes() == before
+    assert _stats_bytes(tmp_path) == stats_before
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"full": True, "since": "2024-01-01"}, "--full cannot be combined"),
+        ({"since": "01/02/2024"}, "--since"),
+        ({"until": "soon"}, "--until"),
+        ({"interval": "week"}, "unknown stats interval"),
+    ],
+)
+def test_run_stats_rejects_bad_options(tmp_path, fake_stats, kwargs, match):
+    with pytest.raises(OptionError, match=match):
+        _stats(tmp_path, **kwargs)
+    assert _stats_bytes(tmp_path) == {}
+
+
+def test_run_stats_requires_credentials(tmp_path, monkeypatch):
+    monkeypatch.delenv("OJS_BASE_URL", raising=False)
+    monkeypatch.delenv("OJS_API_KEY", raising=False)
+    with pytest.raises(ConfigError):
+        api_run.run_stats(out_dir=tmp_path)
 
 
 def test_run_download_explicit_ids_without_a_files_dump_raises(tmp_path):
@@ -1299,3 +1533,158 @@ def test_run_fetch_user_details_merges_and_keeps_unselected(
     assert by_id[1]["country"] == "CA"  # refetched
     assert by_id[1]["_fetched_at"] > old
     assert by_id[2] == {"id": 2, "country": "FR", "_fetched_at": old}  # kept
+
+
+# --- The statistics mark ------------------------------------------------------
+
+
+def _fail_stats_once(monkeypatch):
+    """Make the statistics fail now; ``_stats_work`` restores them."""
+    _break_stats(monkeypatch, HttpError("gateway", status_code=504, reason="Bad"))
+
+
+def _stats_work(monkeypatch):
+    """Restore working statistics and record the timeline requests."""
+    from ojs.api import client as client_mod
+
+    monkeypatch.setattr(client_mod, "fetch_publication_stats", lambda *a, **k: [])
+    return _record_timeline_calls(monkeypatch)
+
+
+def test_run_stats_after_a_failed_first_fetch_pulls_the_history(
+    tmp_path, fake_client, fake_stats, monkeypatch
+):
+    _fail_stats_once(monkeypatch)
+    _fetch(tmp_path)
+    state = _state(tmp_path)
+    assert state["last_sync"]
+    assert state["stats_last_sync"] is None
+
+    calls = _stats_work(monkeypatch)
+    result = _stats(tmp_path)
+
+    assert result.window_start is None
+    assert calls["timelines"]["date_start"] is None
+    assert _state(tmp_path)["stats_last_sync"]
+
+
+def test_incremental_fetch_after_a_failed_first_fetch_pulls_the_history(
+    tmp_path, fake_client, fake_stats, monkeypatch
+):
+    _fail_stats_once(monkeypatch)
+    _fetch(tmp_path)
+    assert _state(tmp_path)["stats_last_sync"] is None
+
+    calls = _stats_work(monkeypatch)
+    result = _fetch(tmp_path)
+
+    assert result.stats_ok is True
+    assert calls["timelines"]["date_start"] is None
+    assert _state(tmp_path)["stats_last_sync"]
+
+
+def test_a_no_stats_first_fetch_leaves_the_history_to_the_next_run(
+    tmp_path, fake_client, fake_stats, monkeypatch
+):
+    api_run.run_fetch(
+        base_url="http://base",
+        api_key="key",
+        out_dir=tmp_path,
+        stats=False,
+        incremental=True,
+    )
+    assert _state(tmp_path)["stats_last_sync"] is None
+
+    calls = _stats_work(monkeypatch)
+    _fetch(tmp_path)
+
+    assert calls["timelines"]["date_start"] is None
+
+
+def test_a_refused_first_fetch_leaves_the_history_to_the_next_run(
+    tmp_path, fake_client, fake_stats, monkeypatch
+):
+    _break_stats(monkeypatch, HttpError("no", status_code=403, reason="Forbidden"))
+    _fetch(tmp_path)
+    assert _state(tmp_path)["stats_last_sync"] is None
+
+    calls = _stats_work(monkeypatch)
+    _fetch(tmp_path)
+
+    assert calls["timelines"]["date_start"] is None
+
+
+def test_a_legacy_state_without_the_stats_mark_still_gets_the_short_window(
+    tmp_path, fake_client, fake_stats, monkeypatch
+):
+    _fetch(tmp_path)
+    state = _state(tmp_path)
+    del state["stats_last_sync"]  # as written before the key existed
+    (tmp_path / "sync_state.json").write_text(json.dumps(state))
+
+    calls = _stats_work(monkeypatch)
+    result = _stats(tmp_path)
+
+    assert result.window_start is not None
+    assert calls["timelines"]["date_start"] == result.window_start
+
+
+def test_run_stats_with_until_does_not_move_the_stats_mark(
+    tmp_path, fake_client, fake_stats
+):
+    _fetch(tmp_path)
+    before = _state(tmp_path)
+
+    _stats(tmp_path, until="2024-02-01")
+
+    assert _state(tmp_path) == before
+
+
+def test_run_fetch_with_stats_until_does_not_move_the_stats_mark(
+    tmp_path, fake_client, fake_stats
+):
+    _fetch(tmp_path)
+    before = _state(tmp_path)
+
+    result = _fetch(tmp_path, stats_until="2024-02-01")
+
+    assert result.stats_ok is True
+    after = _state(tmp_path)
+    assert after["last_sync"] > before["last_sync"]
+    assert after["stats_last_sync"] == before["stats_last_sync"]
+
+
+def test_run_stats_leaves_an_unreadable_state_file_alone(
+    tmp_path, fake_client, fake_stats, caplog
+):
+    _fetch(tmp_path)
+    path = tmp_path / "sync_state.json"
+    truncated = path.read_bytes()[:20]
+    path.write_bytes(truncated)
+
+    with caplog.at_level("WARNING", logger="ojs"):
+        result = _stats(tmp_path)
+
+    assert path.read_bytes() == truncated
+    assert result.publication_stats is not None
+    assert set(_stats_bytes(tmp_path)) == set(STATS_FILES)
+    assert "sync state" in caplog.text
+
+
+def test_cli_prints_a_statistics_failure_once(
+    tmp_path, fake_client, fake_stats, monkeypatch, capsys
+):
+    from typer.testing import CliRunner
+
+    from ojs import cli
+
+    monkeypatch.setenv("OJS_BASE_URL", "http://base")
+    monkeypatch.setenv("OJS_API_KEY", "key")
+    monkeypatch.setenv("OJS_API_DIR", str(tmp_path))
+    _fail_stats_once(monkeypatch)
+
+    r = CliRunner().invoke(cli.app, ["api", "fetch", "--incremental"])
+
+    assert r.exit_code == 0, r.output
+    seen = r.output + capsys.readouterr().out
+    assert seen.lower().count("view statistics were not fetched") == 1

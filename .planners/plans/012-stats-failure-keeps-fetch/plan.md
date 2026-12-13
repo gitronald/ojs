@@ -1,11 +1,11 @@
 ---
 id: 12
 slug: stats-failure-keeps-fetch
-status: active
+status: done
 branch: feature/012-stats-failure-keeps-fetch
 created: 2026-12-07T10:54:39-08:00
-concluded:
-pr:
+concluded: 2026-12-13T15:38:09-08:00
+pr: https://github.com/gitronald/ojs/pull/69
 ---
 
 # Keep the rest of a fetch when view statistics fail, and fetch statistics alone
@@ -153,3 +153,39 @@ behavior change in step 2 is a small diff.
   - Base: `dev` at `ec654da`
   - Worktree: `.worktrees/012-stats-failure-keeps-fetch`
   - PR: pending
+- **2026-12-13T12:47:57-08:00** — PR opened: https://github.com/gitronald/ojs/pull/69
+- **2026-12-13T12:48:08-08:00** — Implemented steps 1 to 5. `run_fetch` now returns a statistics failure on `FetchResult.stats_error` (a 403 or 404 included) and keeps the editorial fetch; `ojs api fetch` prints the warning to stderr and exits 0; `run_stats` and `ojs api stats` fetch the statistics alone. Step 1 is its own commit.
+
+  - One departure from the plan's wording: the plan says the totals file is always overwritten. The existing fetch merges `views_timeline_totals` in a windowed pull, by `(interval, date, kind)`, and overwrites only `publication_stats` (cumulative totals). `run_stats` uses the same helper, so it does the same: a windowed pull merges both timelines and overwrites `publication_stats`.
+  - `run_stats` validates `since`, `until`, and `interval` as `run_fetch` does, and refuses `full` with `since`.
+  - The sync state is written by an `--incremental` or `--full` fetch only, as before; a plain fetch whose statistics fail writes no state, and `run_stats` with no state file fetches from the beginning and writes none.
+  - Checks: ruff, ruff format, and pyrefly pass; 287 tests pass (95% coverage). All tests use the stubbed client. Nothing was run against a live OJS site.
+- **2026-12-13T12:48:18-08:00** — Implemented: 5 commits ahead of `dev`.
+- **2026-12-13T15:42:41-08:00** — Full code review of the PR before the close. Five points were confirmed, three of them about the sync state.
+  - Review follow-up, fixed with tests in `keep the stats history and mark across partial runs`: after a first or `--full` fetch whose statistics failed, the state held `last_sync` and a null `stats_last_sync`, and the window fell back to `last_sync`, so `api stats` and the next incremental fetch asked for about one day and the history was never fetched. A null mark now means the statistics were never fetched and the window is the whole history; a state file from before the key existed is backfilled from `last_sync` when it is read. A first fetch with `--no-stats`, or one refused with a 403 or 404, is covered the same way.
+  - Also fixed there: a run bounded by `--until` (or `--stats-until` on fetch) no longer moves the mark, since the days after the bound were not requested; `api stats` no longer rewrites a state file it could not read, it warns and leaves the file; and a statistics failure is printed once, on stderr, not also by the logger on stdout.
+  - Docs (`update stats docs for the mark and warning fixes`): the README, changelog, docstrings, and `api stats` help say the above, the sentence about a key without statistics access matches what is printed, and a stray blank line in the changelog is gone.
+  - Conscious no-ops: `api stats` names its options `--interval`, `--since`, and `--until` where `api fetch` has the `--stats-` forms; and the small save wrapper in `run_fetch` stays.
+  - Note for a reader of the Plan section: it describes the window falling back to `last_sync`. That fallback is removed, as above.
+  - Checks: ruff, ruff format, pyrefly, pytest 298 passed, coverage 95%. No request was sent to a site.
+
+## Retrospective
+
+- Letting a fetch succeed without its statistics made a new state possible:
+  everything saved, statistics never fetched. The code that reads the state
+  was written when that state could not exist, and its fallback turned it
+  into "fetched just now". A change that makes a failure survivable has to
+  be followed through every reader of what the failure used to prevent.
+- The mark means "statistics are complete up to here". Each of the three
+  state fixes is that sentence applied: a failed first fetch has no such
+  point, a run that stopped at `--until` did not reach now, and an
+  unreadable file is not an empty one.
+- A null value and an absent key now mean different things in the state
+  file (never fetched, and written before the key existed). That is easy to
+  lose in a later refactor, and the tests for the two cases are what hold it.
+- The review reproduced each state bug with the tests' own stub client
+  before anything was changed, which made the fixes and their tests one
+  piece of work.
+- Nothing ran against a live site. A real 504 on the statistics endpoints
+  is where this plan started, and it has not been seen again with the fix
+  in place.
