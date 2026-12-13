@@ -1,10 +1,10 @@
 ---
 id: 12
 slug: stats-failure-keeps-fetch
-status: implemented
+status: done
 branch: feature/012-stats-failure-keeps-fetch
 created: 2026-12-07T10:54:39-08:00
-concluded:
+concluded: 2026-12-13T15:38:09-08:00
 pr: https://github.com/gitronald/ojs/pull/69
 ---
 
@@ -168,3 +168,24 @@ behavior change in step 2 is a small diff.
   - Conscious no-ops: `api stats` names its options `--interval`, `--since`, and `--until` where `api fetch` has the `--stats-` forms; and the small save wrapper in `run_fetch` stays.
   - Note for a reader of the Plan section: it describes the window falling back to `last_sync`. That fallback is removed, as above.
   - Checks: ruff, ruff format, pyrefly, pytest 298 passed, coverage 95%. No request was sent to a site.
+
+## Retrospective
+
+- Letting a fetch succeed without its statistics made a new state possible:
+  everything saved, statistics never fetched. The code that reads the state
+  was written when that state could not exist, and its fallback turned it
+  into "fetched just now". A change that makes a failure survivable has to
+  be followed through every reader of what the failure used to prevent.
+- The mark means "statistics are complete up to here". Each of the three
+  state fixes is that sentence applied: a failed first fetch has no such
+  point, a run that stopped at `--until` did not reach now, and an
+  unreadable file is not an empty one.
+- A null value and an absent key now mean different things in the state
+  file (never fetched, and written before the key existed). That is easy to
+  lose in a later refactor, and the tests for the two cases are what hold it.
+- The review reproduced each state bug with the tests' own stub client
+  before anything was changed, which made the fixes and their tests one
+  piece of work.
+- Nothing ran against a live site. A real 504 on the statistics endpoints
+  is where this plan started, and it has not been seen again with the fix
+  in place.
