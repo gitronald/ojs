@@ -1,7 +1,7 @@
 ---
 id: 13
 slug: website-report-retry
-status: active
+status: implemented
 branch: feature/013-website-report-retry
 created: 2026-12-07T10:54:40-08:00
 concluded:
@@ -130,3 +130,4 @@ Step 1 with the API client's tests green, then steps 2 to 4. One branch and one 
   - Two of the API client's retry tests changed where they patch: `time.sleep` and `MAX_RETRY_AFTER` are now patched on `ojs.retry`, since a patch of the name re-exported from `ojs.api.client` no longer reaches the code that reads it. A caller that patched `ojs.api.client.MAX_RETRY_AFTER` to change the cap would need the same change.
   - Checks: ruff, ruff format, and pyrefly pass; 281 tests pass (95% coverage). All tests use fake clients. Nothing was run against a live OJS site.
   - This branch and plan 012's both add to `CHANGELOG.md` and `README.md`, so the second to merge needs a merge of dev.
+- **2026-12-13T12:51:11-08:00** — Implemented: 5 commits ahead of `dev`.
