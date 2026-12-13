@@ -14,6 +14,7 @@ OJS install and version); the login routes are the standard OJS paths derived fr
 """
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
@@ -21,6 +22,7 @@ import httpx
 
 from ojs.errors import HttpError, OjsError
 from ojs.fsutil import write_bytes_atomic
+from ojs.retry import retry_transient
 
 __all__ = [
     "ReportAuthError",
@@ -123,14 +125,26 @@ def _looks_like_html(text: str) -> bool:
     return text.lstrip(_BOM).lstrip().startswith("<")
 
 
-def login(client: _Client, base_url: str, username: str, password: str) -> None:
+def login(
+    client: _Client,
+    base_url: str,
+    username: str,
+    password: str,
+    *,
+    step: Callable[[str], None] | None = None,
+) -> None:
     """Establish an authenticated OJS session on ``client`` via the login form.
 
     GETs the login page to read its CSRF token, then POSTs the credentials to the
     sign-in route on the same client (whose cookie jar retains the session cookie
     across the redirect). Raises :class:`ReportAuthError` when OJS re-renders the
     sign-in form, which is how it signals bad credentials.
+
+    ``step``, when given, is called with each route's path before its request,
+    so a caller can say which of the two failed.
     """
+    if step is not None:
+        step(LOGIN_PATH)
     page = client.get(_join(base_url, LOGIN_PATH))
     page.raise_for_status()
 
@@ -139,6 +153,8 @@ def login(client: _Client, base_url: str, username: str, password: str) -> None:
     if csrf:
         form["csrfToken"] = csrf
 
+    if step is not None:
+        step(SIGN_IN_PATH)
     response = client.post(_join(base_url, SIGN_IN_PATH), data=form)
     response.raise_for_status()
 
@@ -181,16 +197,35 @@ def download_report(
 ) -> Path:
     """Log in, download the report at ``report_url``, and write it to ``dest``.
 
-    ``report_url`` must already be absolute (see :func:`resolve_report_url`). Opens
-    one ``httpx.Client``, so the login session cookie carries into the report GET.
-    Returns ``dest``. An HTTP failure (error status, timeout, refused connection)
-    raises :class:`~ojs.errors.HttpError` so the CLI reports it without a
-    traceback.
+    ``report_url`` must already be absolute (see :func:`resolve_report_url`). One
+    ``httpx.Client`` serves an attempt, so the login session cookie carries into
+    the report GET. Returns ``dest``.
+
+    A transient failure of any of the three requests (the login page, the
+    sign-in, the report) is retried under the API client's policy
+    (:func:`ojs.retry.retry_transient`): a 429 or a 5xx, a timeout, or a refused
+    connection, three attempts in all. Each attempt opens a new client and logs
+    in again, so none runs on a session a failed request left half made. A
+    :class:`ReportAuthError` is never retried: a wrong password comes back as
+    the sign-in form, and is sent once.
+
+    A failure that outlasts the retries, or any other error status, raises
+    :class:`~ojs.errors.HttpError` so the CLI reports it without a traceback.
+    Nothing is written to ``dest`` unless an attempt succeeds.
     """
-    try:
+    # The request under way, by its path alone, for the retry line. The form
+    # and the credentials are never part of it.
+    current = [LOGIN_PATH]
+    report_path = httpx.URL(report_url).path.lstrip("/")
+
+    def attempt() -> bytes:
         with httpx.Client(follow_redirects=True, timeout=60) as client:
-            login(client, base_url, username, password)
-            content = fetch_report(client, report_url)
+            login(client, base_url, username, password, step=current.append)
+            current.append(report_path)
+            return fetch_report(client, report_url)
+
+    try:
+        content = retry_transient(attempt, label=lambda: current[-1])
     except httpx.HTTPStatusError as e:
         raise HttpError(
             str(e),

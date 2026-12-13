@@ -268,6 +268,289 @@ def test_download_report_transport_error_raises_ojs_error(tmp_path, monkeypatch)
     assert "ConnectError" in str(exc.value)
 
 
+# --- download_report retries --------------------------------------------------
+
+BASE = "https://host/index.php/j"
+REPORT_URL = f"{BASE}/stats/reports/report?pluginName=x"
+
+
+def _status_error(status, *, headers=None):
+    request = httpx.Request("GET", "http://x")
+    response = httpx.Response(status, request=request, headers=headers)
+    return httpx.HTTPStatusError("err", request=request, response=response)
+
+
+class _Attempts:
+    """A client factory whose n-th client fails as the n-th script says.
+
+    Each script maps a step (``login``, ``sign-in``, ``report``) to the
+    exception or response that step gives on that client; a step left out
+    succeeds. Stands in for ``httpx.Client``, so each call is one attempt on a
+    new client, and ``clients`` records them in order.
+    """
+
+    def __init__(self, *scripts):
+        self.scripts = list(scripts)
+        self.clients: list[_ScriptedFlow] = []
+
+    def __call__(self, **kwargs):
+        made = len(self.clients)
+        script = self.scripts[made] if made < len(self.scripts) else {}
+        client = _ScriptedFlow(script)
+        self.clients.append(client)
+        return client
+
+
+class _ScriptedFlow:
+    def __init__(self, script):
+        self.script = script
+        self.steps: list[str] = []
+        self.posts: list[dict] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def _answer(self, step, default):
+        self.steps.append(step)
+        outcome = self.script.get(step, default)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def get(self, url):
+        if url.endswith("/login"):
+            return self._answer("login", _Resp(LOGIN_HTML))
+        return self._answer("report", _Resp(REPORT_CSV))
+
+    def post(self, url, *, data):
+        self.posts.append({"url": url, "data": dict(data)})
+        return self._answer("sign-in", _Resp(DASHBOARD_HTML))
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Record each retry wait in place of sleeping."""
+    from ojs import retry
+
+    waits: list[float] = []
+    monkeypatch.setattr(retry.time, "sleep", waits.append)
+    return waits
+
+
+def _download(monkeypatch, tmp_path, *scripts):
+    attempts = _Attempts(*scripts)
+    monkeypatch.setattr(reports.httpx, "Client", attempts)
+    dest = tmp_path / "reviews-20260101.csv"
+
+    def run():
+        return reports.download_report(
+            base_url=BASE,
+            username="editor",
+            password="s3cret-pw",
+            report_url=REPORT_URL,
+            dest=dest,
+        )
+
+    return attempts, dest, run
+
+
+def test_download_report_retries_a_502_on_the_login_page(
+    tmp_path, monkeypatch, sleeps, caplog
+):
+    attempts, dest, run = _download(
+        monkeypatch, tmp_path, {"login": _status_error(502)}
+    )
+    with caplog.at_level("INFO", logger="ojs"):
+        run()
+
+    assert dest.read_text() == REPORT_CSV
+    assert [c.steps for c in attempts.clients] == [
+        ["login"],
+        ["login", "sign-in", "report"],
+    ]
+    assert sleeps == [2]
+    assert "Retry 1/3 after HTTP 502 (login), waiting 2s..." in caplog.text
+
+
+def test_download_report_logs_in_again_after_a_503_on_the_sign_in(
+    tmp_path, monkeypatch, sleeps, caplog
+):
+    attempts, dest, run = _download(
+        monkeypatch, tmp_path, {"sign-in": _status_error(503)}
+    )
+    with caplog.at_level("INFO", logger="ojs"):
+        run()
+
+    assert dest.read_text() == REPORT_CSV
+    first, second = attempts.clients
+    # The second attempt is a new client that starts again from the login page.
+    assert first is not second
+    assert first.steps == ["login", "sign-in"]
+    assert second.steps == ["login", "sign-in", "report"]
+    assert len(first.posts) == len(second.posts) == 1
+    assert "Retry 1/3 after HTTP 503 (login/signIn)" in caplog.text
+    # The retry line names the step by its path: no form, name, or password.
+    for secret in ("editor", "s3cret-pw", "TOK123", "pluginName"):
+        assert secret not in caplog.text
+
+
+def test_download_report_retries_a_timeout_on_the_report(
+    tmp_path, monkeypatch, sleeps, caplog
+):
+    attempts, dest, run = _download(
+        monkeypatch, tmp_path, {"report": httpx.ReadTimeout("timed out")}
+    )
+    with caplog.at_level("INFO", logger="ojs"):
+        run()
+
+    assert dest.read_text() == REPORT_CSV
+    assert len(attempts.clients) == 2
+    assert sleeps == [2]
+    assert (
+        "Retry 1/3 after ReadTimeout (index.php/j/stats/reports/report)" in caplog.text
+    )
+
+
+def test_download_report_gives_up_after_three_failures(tmp_path, monkeypatch, sleeps):
+    from ojs.errors import HttpError
+
+    attempts, dest, run = _download(
+        monkeypatch,
+        tmp_path,
+        {"login": _status_error(502)},
+        {"report": httpx.ConnectError("refused")},
+        {"report": _status_error(504)},
+    )
+    with pytest.raises(HttpError) as exc:
+        run()
+
+    assert exc.value.status_code == 504
+    assert len(attempts.clients) == 3
+    assert sleeps == [2, 4]
+    assert not dest.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_download_report_exhausted_timeouts_raise_http_error(
+    tmp_path, monkeypatch, sleeps
+):
+    from ojs.errors import HttpError
+
+    timeout = {"report": httpx.ReadTimeout("timed out")}
+    attempts, dest, run = _download(monkeypatch, tmp_path, timeout, timeout, timeout)
+    with pytest.raises(HttpError) as exc:
+        run()
+
+    assert exc.value.status_code is None
+    assert "ReadTimeout" in str(exc.value)
+    assert len(attempts.clients) == 3
+    assert not dest.exists()
+
+
+def test_download_report_never_retries_a_refused_sign_in(tmp_path, monkeypatch, sleeps):
+    attempts, dest, run = _download(
+        monkeypatch, tmp_path, {"sign-in": _Resp(LOGIN_HTML)}
+    )
+    with pytest.raises(ReportAuthError, match="sign-in form"):
+        run()
+
+    # The credentials were posted once.
+    assert len(attempts.clients) == 1
+    assert len(attempts.clients[0].posts) == 1
+    assert sleeps == []
+    assert not dest.exists()
+
+
+def test_download_report_never_retries_html_for_the_report(
+    tmp_path, monkeypatch, sleeps
+):
+    attempts, dest, run = _download(
+        monkeypatch, tmp_path, {"report": _Resp(LOGIN_HTML)}
+    )
+    with pytest.raises(ReportAuthError, match="login page"):
+        run()
+
+    assert len(attempts.clients) == 1
+    assert sleeps == []
+
+
+def test_download_report_does_not_retry_a_404(tmp_path, monkeypatch, sleeps):
+    from ojs.errors import HttpError
+
+    attempts, dest, run = _download(
+        monkeypatch, tmp_path, {"report": _status_error(404)}
+    )
+    with pytest.raises(HttpError) as exc:
+        run()
+
+    assert exc.value.status_code == 404
+    assert len(attempts.clients) == 1
+    assert sleeps == []
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize(("header", "waited"), [("30", 30), ("900", 60), ("1", 2)])
+def test_download_report_honors_retry_after_up_to_the_cap(
+    tmp_path, monkeypatch, sleeps, header, waited
+):
+    attempts, dest, run = _download(
+        monkeypatch,
+        tmp_path,
+        {"report": _status_error(429, headers={"Retry-After": header})},
+    )
+    run()
+
+    assert dest.read_text() == REPORT_CSV
+    assert sleeps == [waited]
+
+
+# --- retry_transient ----------------------------------------------------------
+
+
+def test_retry_transient_passes_other_exceptions_through(sleeps):
+    from ojs.retry import retry_transient
+
+    calls = []
+
+    def attempt():
+        calls.append(1)
+        raise ValueError("not transient")
+
+    with pytest.raises(ValueError, match="not transient"):
+        retry_transient(attempt)
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_retry_transient_labels_the_retry_line(sleeps, caplog):
+    from ojs.retry import retry_transient
+
+    outcomes = [httpx.ConnectError("refused"), _status_error(500), "done"]
+
+    def attempt():
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    with caplog.at_level("INFO", logger="ojs"):
+        assert retry_transient(attempt, label="the step") == "done"
+    assert "Retry 1/3 after ConnectError (the step), waiting 2s..." in caplog.text
+    assert "Retry 2/3 after HTTP 500 (the step), waiting 4s..." in caplog.text
+    assert sleeps == [2, 4]
+
+
+def test_retry_constants_are_one_definition():
+    from ojs import retry
+    from ojs.api import client
+
+    for name in ("MAX_RETRIES", "RETRY_DELAY", "RETRY_STATUSES", "MAX_RETRY_AFTER"):
+        assert getattr(client, name) is getattr(retry, name)
+
+
 # --- write_bytes_atomic -------------------------------------------------------
 
 
