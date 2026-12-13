@@ -131,3 +131,7 @@ Step 1 with the API client's tests green, then steps 2 to 4. One branch and one 
   - Checks: ruff, ruff format, and pyrefly pass; 281 tests pass (95% coverage). All tests use fake clients. Nothing was run against a live OJS site.
   - This branch and plan 012's both add to `CHANGELOG.md` and `README.md`, so the second to merge needs a merge of dev.
 - **2026-12-13T12:51:11-08:00** — Implemented: 5 commits ahead of `dev`.
+- **2026-12-13T15:42:43-08:00** — Full code review of the PR before the close. Two documentation points were confirmed; no code changed.
+  - Review follow-up, fixed in `update docs for where the retry policy lives`: the changelog said the API client's behaviour is unchanged, but the retry now reads its constants from `ojs.retry`, so rebinding one on `ojs.api.client` no longer has an effect; the entry says so. The README's package tree lists `retry.py` and no longer credits the retry to the API client.
+  - Conscious no-ops: a 5xx or a timeout on the sign-in request posts the credentials again, which the plan chose (a wrong password comes back as a sign-in form and is never retried); the constants stay importable from `ojs.api.client` for callers that import them there; the current step is kept in a list the sign-in appends to; and the error raised after the last attempt carries the report URL with its query string, as it did before this plan (the URL is the user's own setting, and the credentials travel in the request body).
+  - Checks: ruff, ruff format, pyrefly, pytest 281 passed, coverage 95%. No request was sent to a site.
