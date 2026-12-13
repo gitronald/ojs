@@ -126,6 +126,7 @@ relational tables.
 
 ```bash
 ojs api fetch               # fetch raw JSON from the OJS REST API
+ojs api stats               # fetch the view statistics alone
 ojs api download            # download submission file artifacts (PDFs, etc.)
 ojs api norm                # normalize API JSON into relational tables
 ojs api schema              # export table_schemas.csv docs
@@ -181,7 +182,29 @@ finest granularity is **daily** (there are no per-event timestamps).
 - `views_timeline` — long format (`submission_id`, `date`, `interval`, `views`, `kind`) with a per-submission abstract and galley series. `interval` records the granularity (`day` or `month`) a point was fetched at, so a file mixing both stays separable — filter on it rather than summing across intervals.
 - `views_timeline_totals` — long format (`date`, `interval`, `views`, `kind`) with the journal-wide abstract and galley series, from the aggregate `/stats/publications/{abstract,galley}` endpoints (the data behind the OJS statistics-page graph). Use this for journal-wide totals rather than summing `views_timeline`.
 
-If the API key lacks stats access, `fetch` prints a warning and skips the stats files, and `norm` simply omits the two tables.
+If the API key lacks stats access (the stats requests return 403 or 404), `fetch` logs a note, skips the stats files, and exits 0, and `norm` simply omits the three tables.
+
+The statistics are fetched last, with one request for each published submission and
+view kind, so they are the part of a fetch most likely to fail on a slow server. When
+one of those requests fails after its retries, `fetch` keeps everything else it
+fetched, leaves the statistics files as they were, prints a warning, and exits 0:
+
+```
+Warning: view statistics were not fetched (HTTP 504 Gateway Time-out); everything else was saved. Run "ojs api stats" to fetch them.
+```
+
+`ojs api stats` fetches the three statistics files and nothing else:
+
+```bash
+ojs api stats                       # the window the sync state gives, merged in
+ojs api stats --since 2026-01-01    # the timelines from a date, merged in
+ojs api stats --full                # the timelines from the beginning, overwritten
+```
+
+It takes `--interval` and `--until` as `fetch` takes `--stats-interval` and
+`--stats-until`. With no sync state (no `--incremental` or `--full` fetch has run in
+the folder) it fetches the timelines from the beginning. A failure, a refusal
+included, is an error and exits 1, and nothing is written.
 
 ### User details
 
@@ -263,6 +286,7 @@ How it works:
 - Submissions and extended submissions are pulled newest-first by `dateLastActivity` and stop early at the watermark. Publication details are skipped for submissions whose `dateLastActivity` is unchanged — the biggest saving, since that endpoint costs one request per submission.
 - A one-day overlap buffer re-pulls the boundary on each run; merges are idempotent (upsert by id), so the overlap is harmless.
 - View stats: `publication_stats` (cumulative totals) is always pulled in full, while the daily `views_timeline` is re-pulled over a rolling window and merged by `(submission_id, interval, date, kind)`, refreshing recent buckets without dropping history.
+- The stats window has its own mark (`stats_last_sync`), which moves only when the statistics were fetched, and not for a run bounded by `--stats-until` (or `--until` for `ojs api stats`), since the days after the bound were not requested. A run whose statistics failed or were skipped still saves the rest and advances the editorial mark, and the next `fetch`, or `ojs api stats`, pulls the window that run missed. A `null` mark means the statistics were never fetched (a first fetch whose statistics failed, were refused, or ran with `--no-stats`), so the next run that fetches them pulls the timelines from the beginning. A state file written before the mark existed takes the editorial mark as its value.
 - File metadata (`--files`) keeps its own per-submission watermark, advanced only by runs that fetched files. Turning `--files` on for an incremental run therefore backfills every submission whose files were never fetched, then skips the unchanged ones on later runs.
 - Users are always pulled in full — the API exposes no recency sort for users. Disabled accounts are included (`status=all`); the endpoint's default returns active accounts only.
 
@@ -360,6 +384,13 @@ Three conventions make these usable from another codebase:
   `fetched`/`total` counts, whether stats succeeded, whether the run was
   incremental, the output directory); `run_norm` returns the table names and row
   counts; `run_download` returns the downloaded and failed records.
+- **A statistics failure is a result, not an exception.** `run_fetch` raises
+  `HttpError` when a request for the editorial data fails. When a statistics
+  request fails or is refused, it returns as usual with `stats_ok` False and the
+  failure in `stats_error`: a `status_code` of 403 or 404 is a refusal, any other
+  status or `None` (a timeout, a refused connection) is a failure.
+  `run_stats(since=..., until=..., interval=..., full=...)` fetches the statistics
+  alone and returns a `StatsResult`; it raises `HttpError` on any failure.
 - **Exceptions, not exit codes.** Library code raises `ojs.errors.OjsError` —
   `ConfigError` (missing credentials or report settings), `OptionError`
   (contradictory or malformed arguments), `MissingDataError` (a required input is

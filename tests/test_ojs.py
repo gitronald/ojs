@@ -1,6 +1,7 @@
 """Tests for ojs."""
 
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -729,11 +730,21 @@ def test_load_sync_state_corrupt_returns_empty(tmp_path):
     }
 
 
-def test_load_sync_state_backfills_stats_last_sync(tmp_path):
-    # A legacy state file written before stats_last_sync existed loads cleanly.
+def test_load_sync_state_backfills_a_missing_stats_last_sync(tmp_path):
+    # A legacy file written before the key existed takes last_sync as the mark.
     path = tmp_path / "sync_state.json"
     path.write_text(
         '{"last_sync": "2026-01-01T00:00:00-07:00", "submission_modified": {}}'
+    )
+    state = load_sync_state(path)
+    assert state["stats_last_sync"] == "2026-01-01T00:00:00-07:00"
+
+
+def test_load_sync_state_keeps_a_null_stats_last_sync(tmp_path):
+    # Present and null means the statistics were never fetched: not backfilled.
+    path = tmp_path / "sync_state.json"
+    path.write_text(
+        '{"last_sync": "2026-01-01T00:00:00-07:00", "stats_last_sync": null}'
     )
     assert load_sync_state(path)["stats_last_sync"] is None
 
@@ -837,11 +848,17 @@ def test_submission_watermark_empty_returns_none():
     assert submission_watermark({"submission_modified": {"1": None}}) is None
 
 
-def test_stats_window_start_from_last_sync_minus_buffer():
-    # Legacy state with no stats_last_sync falls back to last_sync.
-    state = {"last_sync": "2026-05-28T13:09:38-07:00"}
+def test_stats_window_start_from_stats_last_sync_minus_buffer():
+    state = {"stats_last_sync": "2026-05-28T13:09:38-07:00"}
     # Wall-clock date minus the one-day overlap buffer, date-only for dateStart.
     assert stats_window_start(state) == "2026-05-27"
+
+
+def test_stats_window_start_none_when_stats_never_fetched():
+    # last_sync alone does not anchor the window: the history was never pulled.
+    state = {"last_sync": "2026-05-28T13:09:38-07:00", "stats_last_sync": None}
+    assert stats_window_start(state) is None
+    assert stats_window_start({"last_sync": "2026-05-28T13:09:38-07:00"}) is None
 
 
 def test_stats_window_start_prefers_stats_last_sync():
@@ -2573,7 +2590,12 @@ def test_api_fetch_cli_passes_user_detail_options(tmp_path, monkeypatch):
 
     _patch_api_env(tmp_path, monkeypatch)
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(run_mod, "run_fetch", lambda **kw: seen.update(kw))
+
+    def fetch(**kw):
+        seen.update(kw)
+        return SimpleNamespace(stats_error=None)
+
+    monkeypatch.setattr(run_mod, "run_fetch", fetch)
 
     r = CliRunner().invoke(
         cli.app,
@@ -2590,3 +2612,91 @@ def test_api_fetch_cli_passes_user_detail_options(tmp_path, monkeypatch):
     assert r.exit_code == 0, r.output
     assert seen["user_details"] is True
     assert seen["user_roles"] == [4096, 16]
+
+
+@pytest.mark.parametrize(
+    ("error", "warned"),
+    [
+        (HttpError("g", status_code=504, reason="Gateway Time-out"), "HTTP 504"),
+        (HttpError("Request failed: timed out"), "Request failed: timed out"),
+        (HttpError("no", status_code=403, reason="Forbidden"), None),
+        (None, None),
+    ],
+    ids=["server-error", "timeout", "refused", "fetched"],
+)
+def test_api_fetch_cli_warns_when_the_statistics_failed(
+    tmp_path, monkeypatch, error, warned
+):
+    from typer.testing import CliRunner
+
+    from ojs import cli
+    from ojs.api import run as run_mod
+
+    _patch_api_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        run_mod, "run_fetch", lambda **kw: SimpleNamespace(stats_error=error)
+    )
+
+    r = CliRunner().invoke(cli.app, ["api", "fetch"])
+    assert r.exit_code == 0, r.output
+    if warned is None:
+        assert "Warning" not in r.stderr
+    else:
+        assert f"Warning: view statistics were not fetched ({warned}" in r.stderr
+        assert 'everything else was saved. Run "ojs api stats"' in r.stderr
+
+
+def test_api_stats_cli_reaches_run_stats(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from ojs import cli
+    from ojs.api import run as run_mod
+
+    _patch_api_env(tmp_path, monkeypatch)
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(run_mod, "run_stats", lambda **kw: seen.update(kw))
+
+    r = CliRunner().invoke(
+        cli.app,
+        [
+            "api",
+            "stats",
+            "--interval",
+            "month",
+            "--since",
+            "2024-01-01",
+            "--until",
+            "2024-02-01",
+        ],
+    )
+    assert r.exit_code == 0, r.output
+    assert seen == {
+        "interval": "month",
+        "since": "2024-01-01",
+        "until": "2024-02-01",
+        "full": False,
+    }
+
+    r = CliRunner().invoke(cli.app, ["api", "stats", "--full"])
+    assert r.exit_code == 0, r.output
+    assert seen["full"] is True and seen["since"] is None
+
+
+def test_api_stats_cli_reports_an_error(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from ojs import cli
+    from ojs.api import run as run_mod
+
+    _patch_api_env(tmp_path, monkeypatch)
+
+    def failing(**kw):
+        raise HttpError("HTTP 504 Gateway Time-out", status_code=504)
+
+    monkeypatch.setattr(run_mod, "run_stats", failing)
+    r = CliRunner().invoke(cli.app, ["api", "stats"])
+    assert r.exit_code == 1
+    assert "Error: HTTP 504 Gateway Time-out" in r.output
+
+    r = CliRunner().invoke(cli.app, ["api", "stats", "--interval", "week"])
+    assert r.exit_code == 2
