@@ -158,6 +158,108 @@ def _validate_date(flag: str, value: str) -> None:
         raise OptionError(f"{flag} must be YYYY-MM-DD") from e
 
 
+def _save_dump(
+    path: Path,
+    items: list[dict[str, Any]],
+    key: str | KeyFn,
+    *,
+    merge: bool,
+    incr_label: str,
+    full_label: str,
+) -> tuple[list[dict[str, Any]], DatasetCount]:
+    """Merge ``items`` into the dump at ``path``, or overwrite it, and report."""
+    if merge:
+        merged = merge_write_json(path, items, key)
+        logger.info(f"Merged {len(items)} {incr_label} ({len(merged)} total)")
+        return merged, DatasetCount(len(items), len(merged))
+    write_json(path, items)
+    logger.info(f"Saved {len(items)} {full_label}")
+    return items, DatasetCount(len(items), len(items))
+
+
+def _fetch_stats(
+    base_url: str,
+    api_key: str,
+    api_out_dir: Path,
+    *,
+    interval: str,
+    date_start: str | None,
+    date_end: str | None,
+    merge: bool,
+) -> tuple[DatasetCount, DatasetCount, DatasetCount]:
+    """Fetch the three view-statistics datasets and write them, all or nothing.
+
+    Returns the counts of ``publication_stats``, ``views_timeline``, and
+    ``views_timeline_totals``. The files are written only once all three fetches
+    returned, so a failure leaves the earlier files as they were. ``merge``
+    merges the two timelines into the existing dumps (a windowed pull);
+    otherwise they are overwritten. The totals file is always overwritten.
+
+    Raises:
+        HttpError: a statistics request failed after its retries.
+    """
+    # publication_stats are cumulative totals, so they are always pulled in
+    # full and overwritten -- windowing them would corrupt the totals. The
+    # date window applies only to the per-period timelines, which merge
+    # safely by (submission_id, date, kind) and so refresh recent buckets
+    # without dropping history.
+    pub_stats = client.fetch_publication_stats(base_url, api_key)
+    # Only published submissions appear in the stats response; reuse
+    # their ids so per-submission timeline calls skip unpublished work.
+    stat_submission_ids = [
+        sid
+        for record in pub_stats
+        if (sid := (record.get("publication") or {}).get("id")) is not None
+    ]
+    timeline = client.fetch_view_timelines(
+        base_url,
+        api_key,
+        stat_submission_ids,
+        interval=interval,
+        date_start=date_start,
+        date_end=date_end,
+    )
+    # Journal-wide aggregate (the statistics-page graph). Abstract and
+    # galley come from distinct endpoints, so these series differ even
+    # when the per-submission endpoints collapse to identical values.
+    timeline_totals = client.fetch_view_timeline_totals(
+        base_url,
+        api_key,
+        interval=interval,
+        date_start=date_start,
+        date_end=date_end,
+    )
+    write_json(api_out_dir / "publication_stats.json", pub_stats)
+    logger.info(f"Saved {len(pub_stats)} publication stat records")
+    pub_stats_count = DatasetCount(len(pub_stats), len(pub_stats))
+    # Keys use .get() (a missing field yields a None component, not a
+    # KeyError that would strand the watermark) and include `interval`, so
+    # switching the stats interval partitions day vs month series into
+    # disjoint keyspaces instead of merging them into a double-counted pile.
+    _, timeline_count = _save_dump(
+        api_out_dir / "views_timeline.json",
+        timeline,
+        lambda p: (
+            p.get("_submission_id"),
+            p.get("interval"),
+            p.get("date"),
+            p.get("kind"),
+        ),
+        merge=merge,
+        incr_label="view-timeline points",
+        full_label="view-timeline points",
+    )
+    _, totals_count = _save_dump(
+        api_out_dir / "views_timeline_totals.json",
+        timeline_totals,
+        lambda p: (p.get("interval"), p.get("date"), p.get("kind")),
+        merge=merge,
+        incr_label="timeline-total points",
+        full_label="timeline-total points",
+    )
+    return pub_stats_count, timeline_count, totals_count
+
+
 def run_fetch(
     *,
     base_url: str | None = None,
@@ -253,13 +355,14 @@ def run_fetch(
         full_label: str,
     ) -> tuple[list[dict[str, Any]], DatasetCount]:
         """Merge (incremental) or overwrite (full) `items` at `path`, and report."""
-        if do_incremental:
-            merged = merge_write_json(path, items, key)
-            logger.info(f"Merged {len(items)} {incr_label} ({len(merged)} total)")
-            return merged, DatasetCount(len(items), len(merged))
-        write_json(path, items)
-        logger.info(f"Saved {len(items)} {full_label}")
-        return items, DatasetCount(len(items), len(items))
+        return _save_dump(
+            path,
+            items,
+            key,
+            merge=do_incremental,
+            incr_label=incr_label,
+            full_label=full_label,
+        )
 
     submissions = client.fetch_submissions(
         resolved_base_url, resolved_api_key, since=sub_since if do_incremental else None
@@ -357,47 +460,21 @@ def run_fetch(
     timeline_count: DatasetCount | None = None
     totals_count: DatasetCount | None = None
     if stats:
-        # publication_stats are cumulative totals, so they are always pulled in
-        # full and overwritten -- windowing them would corrupt the totals. The
-        # rolling window applies only to the per-day views_timeline, which merges
-        # safely by (submission_id, date, kind) and so refreshes recent buckets
-        # without dropping history.
+        # The rolling window applies only to the timelines (see _fetch_stats).
         timeline_since = (
             stats_since
             if stats_since is not None
             else (stats_window_start(state) if do_incremental else None)
         )
         try:
-            # No date window: /stats/publications returns cumulative totals, so
-            # windowing would truncate them (see the comment above). Only the
-            # per-period timelines below take the rolling window.
-            pub_stats = client.fetch_publication_stats(
-                resolved_base_url, resolved_api_key
-            )
-            # Only published submissions appear in the stats response; reuse
-            # their ids so per-submission timeline calls skip unpublished work.
-            stat_submission_ids = [
-                sid
-                for record in pub_stats
-                if (sid := (record.get("publication") or {}).get("id")) is not None
-            ]
-            timeline = client.fetch_view_timelines(
+            pub_stats_count, timeline_count, totals_count = _fetch_stats(
                 resolved_base_url,
                 resolved_api_key,
-                stat_submission_ids,
+                api_out_dir,
                 interval=stats_interval,
                 date_start=timeline_since,
                 date_end=stats_until,
-            )
-            # Journal-wide aggregate (the statistics-page graph). Abstract and
-            # galley come from distinct endpoints, so these series differ even
-            # when the per-submission endpoints collapse to identical values.
-            timeline_totals = client.fetch_view_timeline_totals(
-                resolved_base_url,
-                resolved_api_key,
-                interval=stats_interval,
-                date_start=timeline_since,
-                date_end=stats_until,
+                merge=do_incremental,
             )
         except HttpError as e:
             if e.status_code in client.SKIP_STATUSES:
@@ -408,33 +485,6 @@ def run_fetch(
             else:
                 raise
         else:
-            # publication_stats are cumulative totals -- always overwritten in full.
-            write_json(api_out_dir / "publication_stats.json", pub_stats)
-            logger.info(f"Saved {len(pub_stats)} publication stat records")
-            pub_stats_count = DatasetCount(len(pub_stats), len(pub_stats))
-            # Keys use .get() (a missing field yields a None component, not a
-            # KeyError that would strand the watermark) and include `interval`, so
-            # switching the stats interval partitions day vs month series into
-            # disjoint keyspaces instead of merging them into a double-counted pile.
-            _, timeline_count = _save(
-                api_out_dir / "views_timeline.json",
-                timeline,
-                lambda p: (
-                    p.get("_submission_id"),
-                    p.get("interval"),
-                    p.get("date"),
-                    p.get("kind"),
-                ),
-                incr_label="view-timeline points",
-                full_label="view-timeline points",
-            )
-            _, totals_count = _save(
-                api_out_dir / "views_timeline_totals.json",
-                timeline_totals,
-                lambda p: (p.get("interval"), p.get("date"), p.get("kind")),
-                incr_label="timeline-total points",
-                full_label="timeline-total points",
-            )
             stats_ok = True
 
     # Advance sync state only after every fetch above succeeded, so a failed run
