@@ -1,10 +1,10 @@
 ---
 id: 13
 slug: website-report-retry
-status: implemented
+status: done
 branch: feature/013-website-report-retry
 created: 2026-12-07T10:54:40-08:00
-concluded:
+concluded: 2026-12-13T15:38:48-08:00
 pr: https://github.com/gitronald/ojs/pull/70
 ---
 
@@ -135,3 +135,20 @@ Step 1 with the API client's tests green, then steps 2 to 4. One branch and one 
   - Review follow-up, fixed in `update docs for where the retry policy lives`: the changelog said the API client's behaviour is unchanged, but the retry now reads its constants from `ojs.retry`, so rebinding one on `ojs.api.client` no longer has an effect; the entry says so. The README's package tree lists `retry.py` and no longer credits the retry to the API client.
   - Conscious no-ops: a 5xx or a timeout on the sign-in request posts the credentials again, which the plan chose (a wrong password comes back as a sign-in form and is never retried); the constants stay importable from `ojs.api.client` for callers that import them there; the current step is kept in a list the sign-in appends to; and the error raised after the last attempt carries the report URL with its query string, as it did before this plan (the URL is the user's own setting, and the credentials travel in the request body).
   - Checks: ruff, ruff format, pyrefly, pytest 281 passed, coverage 95%. No request was sent to a site.
+
+## Retrospective
+
+- The retry was lifted out of the API client so the website reports could
+  share it. Moving a policy also moves where its constants are read from,
+  and "still importable" is not "still adjustable from the old place". The
+  tests had to change where they patch, which was the sign the changelog
+  needed the same sentence.
+- A report fetch is a sign-in and then a download on one session, so a
+  retry has to start again from the sign-in. Deciding what is safe to repeat
+  there (a gateway error, yes; a rejected password, never) was the real
+  design question, and the plan answered it before any code.
+- The retry notice names the step that failed by its route only. Keeping
+  the query string and the form out of every message was a rule from the
+  start, and the review checked the error text for it.
+- Nothing ran against a live site, so the retry has only met made-up
+  failures.
