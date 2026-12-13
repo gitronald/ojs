@@ -23,6 +23,7 @@ ojs/
 ├── errors.py           # OjsError hierarchy raised by the run entry points
 ├── fsutil.py           # Atomic file writes shared by every pipeline
 ├── paths.py            # Output directory resolution (argument → env var → default)
+├── retry.py            # Shared retry policy for both pipelines (retry_transient)
 ├── schema.py           # Typed schema framework: Column/Table, apply(), doc export
 ├── utils.py            # HTML stripping, localized fields, sample logging
 ├── website/            # Website CSV-export pipelines
@@ -36,7 +37,7 @@ ojs/
 │       └── schemas.py      # Reviews schema
 └── api/                # REST pipeline
     ├── run.py          # run_fetch / run_download / run_norm entry points
-    ├── client.py       # OJS REST client (httpx, pagination, retry, early-stop)
+    ├── client.py       # OJS REST client (httpx, pagination, early-stop)
     ├── files.py        # Submission file artifact downloads (disk layout, manifest)
     ├── normalize.py    # JSON → relational tables (schema-driven)
     ├── schemas.py      # API table schema classes
@@ -162,6 +163,11 @@ CSV lands in `OJS_DOWNLOADS_DIR` as `reviews-<YYYYMMDD>.csv` /
 `articles-<YYYYMMDD>.csv`, where the matching `norm` command picks up the newest
 file. The report URLs are instance-specific — set them in `.env` (see
 `.env.example`).
+
+A transient failure of the login or the download (a 429, a 5xx, a timeout, a refused
+connection) is retried as the API requests are: three attempts, waiting 2 then 4
+seconds, each one logging in again on a new session. A refused sign-in is never
+retried, so a wrong password is sent once.
 
 ### Article view stats
 
@@ -395,7 +401,7 @@ Three conventions make these usable from another codebase:
   `ConfigError` (missing credentials or report settings), `OptionError`
   (contradictory or malformed arguments), `MissingDataError` (a required input is
   not on disk), `HttpError` (an API request or report download failed after
-  retries; carries `status_code` and `reason`). The CLI catches these and maps
+  any retries; carries `status_code` and `reason`). The CLI catches these and maps
   them back to its usual messages and exit codes.
 
 Progress goes to the `ojs` logger, which the package fits with a `NullHandler`,

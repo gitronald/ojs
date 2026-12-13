@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `ojs articles fetch`, `ojs reviews fetch`, and `download_report` retry a transient failure of the login page, the sign-in, or the report download (a 429, a 5xx, a timeout, a refused connection) under the API client's policy: three attempts, waiting 2 then 4 seconds, with an integer `Retry-After` honored up to 60 seconds. Each attempt logs in again on a new client. A refused sign-in (`ReportAuthError`) and any other error status are not retried.
+- The retry policy and its constants live in the new `ojs.retry` module (`retry_transient`). The constants are still importable from `ojs.api.client`, and the API client retries as before. The retry reads them from `ojs.retry`, so rebinding one on `ojs.api.client` no longer changes it; rebind it on `ojs.retry`.
 - A view-statistics request that fails after its retries no longer fails `ojs api fetch` or `run_fetch`. The editorial data is saved, the sync state advances with the earlier `stats_last_sync` kept (so the next fetch pulls the missed window, or the whole history when the statistics were never fetched, as after a failed first fetch or `--no-stats`), the statistics files are left as they were, and the CLI prints one warning to stderr and exits 0. A fetch with `--stats-until` does not move `stats_last_sync`. `run_fetch` no longer raises `HttpError` for a statistics failure: read `stats_ok` and `stats_error` on the result.
 - `ojs.__version__` is read from the installed package's metadata (`0+unknown` without it), not from a literal in the package.
 
