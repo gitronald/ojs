@@ -23,6 +23,7 @@ ojs/
 ├── errors.py           # OjsError hierarchy raised by the run entry points
 ├── fsutil.py           # Atomic file writes shared by every pipeline
 ├── paths.py            # Output directory resolution (argument → env var → default)
+├── retry.py            # Shared retry policy for both pipelines (retry_transient)
 ├── schema.py           # Typed schema framework: Column/Table, apply(), doc export
 ├── utils.py            # HTML stripping, localized fields, sample logging
 ├── website/            # Website CSV-export pipelines
@@ -36,7 +37,7 @@ ojs/
 │       └── schemas.py      # Reviews schema
 └── api/                # REST pipeline
     ├── run.py          # run_fetch / run_download / run_norm entry points
-    ├── client.py       # OJS REST client (httpx, pagination, retry, early-stop)
+    ├── client.py       # OJS REST client (httpx, pagination, early-stop)
     ├── files.py        # Submission file artifact downloads (disk layout, manifest)
     ├── normalize.py    # JSON → relational tables (schema-driven)
     ├── schemas.py      # API table schema classes

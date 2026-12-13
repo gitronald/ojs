@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - `ojs articles fetch`, `ojs reviews fetch`, and `download_report` retry a transient failure of the login page, the sign-in, or the report download (a 429, a 5xx, a timeout, a refused connection) under the API client's policy: three attempts, waiting 2 then 4 seconds, with an integer `Retry-After` honored up to 60 seconds. Each attempt logs in again on a new client. A refused sign-in (`ReportAuthError`) and any other error status are not retried.
-- The retry policy and its constants live in the new `ojs.retry` module (`retry_transient`). The constants are still importable from `ojs.api.client`; the API client's behavior is unchanged.
+- The retry policy and its constants live in the new `ojs.retry` module (`retry_transient`). The constants are still importable from `ojs.api.client`, and the API client retries as before. The retry reads them from `ojs.retry`, so rebinding one on `ojs.api.client` no longer changes it; rebind it on `ojs.retry`.
 - `ojs.__version__` is read from the installed package's metadata (`0+unknown` without it), not from a literal in the package.
 
 ## [0.11.3] - 2026-11-13
