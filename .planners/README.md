@@ -2,7 +2,7 @@
 
 | # | Plan | Status | Concluded | PR |
 |---|---|---|---|---|
-| 012 | [Keep the rest of a fetch when view statistics fail, and fetch statistics alone](plans/012-stats-failure-keeps-fetch/plan.md) | active | — | — |
+| 012 | [Keep the rest of a fetch when view statistics fail, and fetch statistics alone](plans/012-stats-failure-keeps-fetch/plan.md) | active | — | [#69](https://github.com/gitronald/ojs/pull/69) |
 | 013 | [Retry the website login and report download](plans/013-website-report-retry/plan.md) | draft | — | — |
 | 001 | [Verify last modified date for review-assignment edits](plans/001-verify-modified-date/plan.md) | draft | — | — |
 | 000 | [Investigate submission file binary download](plans/000-submission-file-downloads/plan.md) | draft | — | — |

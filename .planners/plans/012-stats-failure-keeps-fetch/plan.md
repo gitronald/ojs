@@ -5,7 +5,7 @@ status: active
 branch: feature/012-stats-failure-keeps-fetch
 created: 2026-12-07T10:54:39-08:00
 concluded:
-pr:
+pr: https://github.com/gitronald/ojs/pull/69
 ---
 
 # Keep the rest of a fetch when view statistics fail, and fetch statistics alone
@@ -153,3 +153,4 @@ behavior change in step 2 is a small diff.
   - Base: `dev` at `ec654da`
   - Worktree: `.worktrees/012-stats-failure-keeps-fetch`
   - PR: pending
+- **2026-12-13T12:47:57-08:00** — PR opened: https://github.com/gitronald/ojs/pull/69
