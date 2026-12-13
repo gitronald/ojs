@@ -123,3 +123,10 @@ Step 1 with the API client's tests green, then steps 2 to 4. One branch and one 
   - Worktree: `.worktrees/013-website-report-retry`
   - PR: pending
 - **2026-12-13T12:51:08-08:00** — PR opened: https://github.com/gitronald/ojs/pull/70
+- **2026-12-13T12:51:09-08:00** — Implemented steps 1 to 4. `ojs/retry.py` holds the constants and `retry_transient`; `_request_with_retry` is rewritten on it with its signature, its `HttpError`, and its token redaction; `download_report` retries the whole login and fetch sequence on a new client per attempt.
+
+  - `retry_transient`'s `label` takes a string or a callable returning one. The report attempt has three requests, and a callable lets the retry line name the one that failed: `Retry 1/3 after HTTP 503 (login/signIn), waiting 2s...`. `login` gained an optional keyword `step` callback for this. The label is the route's path alone; the report URL's query string, the form, and the credentials are not logged, and a test asserts it.
+  - The API client's line is unchanged (no label).
+  - Two of the API client's retry tests changed where they patch: `time.sleep` and `MAX_RETRY_AFTER` are now patched on `ojs.retry`, since a patch of the name re-exported from `ojs.api.client` no longer reaches the code that reads it. A caller that patched `ojs.api.client.MAX_RETRY_AFTER` to change the cap would need the same change.
+  - Checks: ruff, ruff format, and pyrefly pass; 281 tests pass (95% coverage). All tests use fake clients. Nothing was run against a live OJS site.
+  - This branch and plan 012's both add to `CHANGELOG.md` and `README.md`, so the second to merge needs a merge of dev.
