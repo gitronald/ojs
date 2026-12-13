@@ -1,8 +1,8 @@
 ---
 id: 13
 slug: website-report-retry
-status: draft
-branch:
+status: active
+branch: feature/013-website-report-retry
 created: 2026-12-07T10:54:40-08:00
 concluded:
 pr:
@@ -114,3 +114,11 @@ The API client's own retry tests pass unchanged, apart from where they patch `sl
 ### Order
 
 Step 1 with the API client's tests green, then steps 2 to 4. One branch and one PR.
+
+## Log
+
+- **2026-12-13T12:48:26-08:00** — Activated.
+  - Branch: `feature/013-website-report-retry`
+  - Base: `dev` at `0644c18`
+  - Worktree: `.worktrees/013-website-report-retry`
+  - PR: pending
