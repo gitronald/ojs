@@ -49,6 +49,14 @@ class _FakeResponse:
         # JSON-path tests never read it.
         return b""
 
+    @property
+    def status_code(self) -> int:
+        return 200
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {}
+
 
 class _FakeClient:
     """Returns staged payloads in order, one per GET call."""
@@ -1522,8 +1530,10 @@ def test_fetch_submission_files_unwraps_envelope_and_bare_array():
 
 
 class _DownloadResponse:
-    def __init__(self, content):
+    def __init__(self, content, content_type="application/pdf"):
         self.content = content
+        self.status_code = 200
+        self.headers = {"content-type": content_type}
 
     def raise_for_status(self):
         pass
@@ -2302,6 +2312,178 @@ def test_fetch_all_submission_files_propagates_other_errors(monkeypatch):
     monkeypatch.setattr(client_mod, "_fetch_submission_files", fake_fetch)
     with pytest.raises(HttpError):
         client_mod.fetch_all_submission_files("http://base", "key", [{"id": 1}])
+
+
+class _RefusingClient:
+    """Answers each URL with a 200 whose body and content type are given per URL."""
+
+    def __init__(self, replies):
+        self.replies = replies
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def get(self, url, params=None):
+        content, content_type = self.replies[url]
+        return _DownloadResponse(content, content_type)
+
+
+def _file(file_id, name, mimetype, file_stage=11):
+    return {
+        "_submission_id": 5,
+        "id": file_id - 800,
+        "fileId": file_id,
+        "fileStage": file_stage,
+        "name": name,
+        "mimetype": mimetype,
+        "url": f"http://base/files/{file_id}",
+        "revisions": [],
+    }
+
+
+def test_download_files_records_a_200_refusal_and_writes_nothing(monkeypatch, tmp_path):
+    # OJS 3.3's grid handler turns the API token away with a 200 JSON envelope.
+    # That is a failure like a 403, not a file to save under the file's name.
+    from ojs.api import files as files_mod
+
+    client = _RefusingClient(
+        {
+            "http://base/files/900": (b"%PDF-1.7", "application/pdf"),
+            "http://base/files/901": (
+                b'{"status":false,"content":"Access denied."}',
+                "application/json",
+            ),
+            "http://base/files/902": (
+                b"<html>login</html>",
+                "text/html; charset=utf-8",
+            ),
+        }
+    )
+    monkeypatch.setattr(files_mod, "_http_client", lambda: client)
+
+    records, failed = files_mod.download_files(
+        [
+            _file(900, "ok.pdf", "application/pdf"),
+            _file(901, "denied.pdf", "application/pdf"),
+            _file(902, "login.docx", "application/msword"),
+        ],
+        api_key="key",
+        dest_dir=tmp_path,
+        downloaded={},
+    )
+
+    assert [r["file_id"] for r in records] == [900]
+    assert [(r["file_id"], r["status"]) for r in failed] == [(901, 200), (902, 200)]
+    assert failed[0]["reason"] == "OJS refused the download: Access denied."
+    assert failed[1]["reason"] == "got text/html, expected application/msword"
+    assert not (tmp_path / "5/production_ready/901_denied.pdf").exists()
+    assert not (tmp_path / "5/production_ready/902_login.docx").exists()
+
+
+def test_download_files_keeps_a_file_whose_own_type_is_html_or_json(
+    monkeypatch, tmp_path
+):
+    # An HTML galley is served as text/html, and an uploaded JSON file as
+    # application/json: neither is a refusal when the file's mimetype says so.
+    from ojs.api import files as files_mod
+
+    client = _RefusingClient(
+        {
+            "http://base/files/900": (b"<html>article</html>", "text/html"),
+            "http://base/files/901": (b'{"data": [1, 2]}', "application/json"),
+        }
+    )
+    monkeypatch.setattr(files_mod, "_http_client", lambda: client)
+
+    records, failed = files_mod.download_files(
+        [
+            _file(900, "galley.html", "text/html"),
+            _file(901, "data.json", "application/json"),
+        ],
+        api_key="key",
+        dest_dir=tmp_path,
+        downloaded={},
+    )
+
+    assert failed == []
+    assert [r["file_id"] for r in records] == [900, 901]
+
+
+def test_refusal_reason_reads_the_rest_error_shape_and_unknown_mimetypes():
+    from ojs.api.files import refusal_reason
+
+    rest_error = b'{"error":"api.403.unauthorized","errorMessage":"No access."}'
+    assert (
+        refusal_reason(rest_error, "application/json", "application/pdf")
+        == "OJS refused the download: No access."
+    )
+    # A JSON error envelope is a refusal even for a file that is itself JSON.
+    assert refusal_reason(
+        b'{"status": false}', "application/json", "application/json"
+    ) == ("OJS refused the download: status false")
+    # With no mimetype in the metadata, an HTML page is taken as a refusal.
+    assert refusal_reason(b"<html/>", "text/html", None) == (
+        "got text/html, expected the file"
+    )
+    assert refusal_reason(b"%PDF", None, None) is None
+    assert refusal_reason(b"not json", "application/json", "application/pdf") == (
+        "got application/json, expected application/pdf"
+    )
+
+
+def test_download_targets_carries_each_revision_mimetype():
+    from ojs.api.files import download_targets
+
+    file = _file(900, "a.docx", "application/msword")
+    file["revisions"] = [
+        {"fileId": 899, "url": "http://base/files/899", "mimetype": "application/pdf"},
+        {"fileId": 898, "url": "http://base/files/898"},
+    ]
+    assert [(t["file_id"], t["mimetype"]) for t in download_targets(file)] == [
+        (900, "application/msword"),
+        (899, "application/pdf"),
+        (898, "application/msword"),
+    ]
+
+
+def test_drop_refusal_stubs_removes_stub_files_and_records(tmp_path):
+    from ojs.api.files import drop_refusal_stubs
+
+    stub = tmp_path / "5/production_ready/901_denied.pdf"
+    stub.parent.mkdir(parents=True)
+    stub.write_bytes(b'{"status":false,"content":"Access denied."}')
+    real = tmp_path / "5/production_ready/900_ok.pdf"
+    real.write_bytes(b"%PDF-1.7")
+    outside = tmp_path.parent / "outside.json"
+    outside.write_bytes(b'{"status":false}')
+    manifest = [
+        {"file_id": 900, "path": "5/production_ready/900_ok.pdf"},
+        {"file_id": 901, "path": "5/production_ready/901_denied.pdf"},
+        {"file_id": 902, "path": "../outside.json"},
+        {"file_id": 903, "path": "5/production_ready/903_gone.pdf"},
+        {"file_id": 904},
+    ]
+
+    kept, dropped = drop_refusal_stubs(manifest, tmp_path)
+
+    assert dropped == 1
+    assert [r["file_id"] for r in kept] == [900, 902, 903, 904]
+    assert not stub.exists()
+    assert real.exists()
+    # A path outside the download tree is neither read as a stub nor deleted.
+    assert outside.exists()
+
+
+def test_is_refusal_stub_ignores_large_files(tmp_path):
+    from ojs.api import files as files_mod
+
+    big = tmp_path / "big.pdf"
+    big.write_bytes(b'{"status":false,"content":"' + b"x" * 5000 + b'"}')
+    assert files_mod.is_refusal_stub(big) is False
+    assert files_mod.is_refusal_stub(tmp_path / "missing.pdf") is False
 
 
 def test_download_files_never_leaves_a_truncated_file_after_a_crash(

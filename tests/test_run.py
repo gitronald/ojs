@@ -605,6 +605,8 @@ def test_run_download_selects_and_records(tmp_path, monkeypatch):
 
     class _Resp:
         content = b"PDFDATA"
+        status_code = 200
+        headers = {"content-type": "application/pdf"}
 
         def raise_for_status(self):
             pass
@@ -664,6 +666,8 @@ def _stub_file_downloads(monkeypatch) -> None:
 
     class _Resp:
         content = b"PDFDATA"
+        status_code = 200
+        headers = {"content-type": "application/pdf"}
 
         def raise_for_status(self):
             pass
@@ -770,6 +774,8 @@ def test_run_download_records_inaccessible_files(tmp_path, monkeypatch):
 
     class _Resp:
         content = b"PDFDATA"
+        status_code = 200
+        headers = {"content-type": "application/pdf"}
 
         def raise_for_status(self):
             pass
@@ -840,6 +846,64 @@ def test_run_download_records_inaccessible_files(tmp_path, monkeypatch):
     # scrolling past in the log.
     skipped = json.loads((tmp_path / "files" / "skipped.json").read_text())
     assert [r["file_id"] for r in skipped] == [901]
+
+
+def test_run_download_retries_stubs_from_earlier_runs_and_warns(
+    tmp_path, monkeypatch, caplog
+):
+    """A stub an earlier run saved is dropped and retried; a refusal is warned."""
+    from ojs.api import files as files_mod
+
+    class _Refusal:
+        content = b'{"status":false,"content":"Access denied."}'
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        def raise_for_status(self):
+            pass
+
+    class _Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None):
+            return _Refusal()
+
+    monkeypatch.setattr(files_mod, "_http_client", _Client)
+
+    api_dir = tmp_path / "api"
+    _write_one_file_record(api_dir)
+    files_dir = tmp_path / "files"
+    stub = files_dir / "5/production_ready/900_final.pdf"
+    stub.parent.mkdir(parents=True)
+    stub.write_bytes(_Refusal.content)
+    (files_dir / "manifest.json").write_text(
+        json.dumps([{"file_id": 900, "path": "5/production_ready/900_final.pdf"}])
+    )
+
+    with caplog.at_level("INFO", logger="ojs"):
+        result = api_run.run_download(
+            base_url="http://base",
+            api_key="key",
+            api_dir=api_dir,
+            dest_dir=files_dir,
+            submission_ids=[5],
+            fetch=False,
+        )
+
+    # The stub was dropped, so the file was asked for again, and refused.
+    assert result.downloaded == []
+    assert [(r["file_id"], r["status"]) for r in result.failed] == [(900, 200)]
+    assert json.loads((files_dir / "manifest.json").read_text()) == []
+    assert not stub.exists()
+    skipped = json.loads((files_dir / "skipped.json").read_text())
+    assert [r["file_id"] for r in skipped] == [900]
+    assert "WARNING: removed 1 files from earlier runs" in caplog.text
+    assert "WARNING: 1 files were not downloaded" in caplog.text
+    assert "OJS refused the API token" in caplog.text
 
 
 # --- website run --------------------------------------------------------------

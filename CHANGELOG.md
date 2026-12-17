@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A view-statistics request that fails after its retries no longer fails `ojs api fetch` or `run_fetch`. The editorial data is saved, the sync state advances with the earlier `stats_last_sync` kept (so the next fetch pulls the missed window, or the whole history when the statistics were never fetched, as after a failed first fetch or `--no-stats`), the statistics files are left as they were, and the CLI prints one warning to stderr and exits 0. A fetch with `--stats-until` does not move `stats_last_sync`. `run_fetch` no longer raises `HttpError` for a statistics failure: read `stats_ok` and `stats_error` on the result.
 - `ojs.__version__` is read from the installed package's metadata (`0+unknown` without it), not from a literal in the package.
 
+### Fixed
+
+- `ojs api download` and `run_download` no longer save an OJS refusal as the file. A `200` reply that is an OJS JSON error, or that is JSON or HTML when the file's `mimetype` is not, is recorded in `skipped.json` and `DownloadResult.failed` with status `200` and the reason, and nothing is written. A stub that an earlier run saved this way is deleted, dropped from `manifest.json`, and fetched again. The run ends with a warning that counts the files not downloaded, and says when OJS refused the API token itself, which on OJS 3.3 is every file that is not published.
+
 ## [0.11.3] - 2026-11-13
 
 - Sync the development tooling with repotemplates 0.15.0: bump the ruff pre-commit hook to v0.17.3 and relock `ruff` to match, bump the `setup-uv` action to v10.3.3 in both workflows, rename the template stamp table in `pyproject.toml` to `[tool.repotemplates]`, and point the Dependabot config's guide link at the renamed template repo.

@@ -263,6 +263,21 @@ Files are laid out under `OJS_FILES_DIR` as
 every artifact by its immutable physical `fileId`, so reruns skip files already
 on disk — new uploads and revisions are downloaded incrementally.
 
+A file the server will not serve is not written. It is listed in `skipped.json`
+beside the manifest, with its HTTP status and the reason, and the run ends with a
+warning that counts them. OJS refuses some downloads with a `200` whose body is a
+JSON error or an HTML page rather than the file, so a `200` counts as a refusal
+when its content type is JSON or HTML and the file's own `mimetype` is not. A
+stub of this kind that an earlier version saved under the file's name is deleted,
+dropped from the manifest, and fetched again on the next run.
+
+**Limitation on OJS 3.3.** The API token cannot download submission files. OJS
+3.3's REST API returns file metadata only, and the editorial download handler
+that each file's `url` points to authorizes by logged-in session, never by API
+token, so every file comes back refused with `Access denied.`. Published galleys
+are public on the journal's article pages, and files that are not published need
+a logged-in session.
+
 **Rounds and revisions.** OJS tracks two distinct axes. A file's *stage*
 (`fileStage`) says where in the workflow it lives; review files additionally
 carry an `assocId` naming the **review round** they belong to. Separately, each

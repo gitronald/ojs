@@ -115,3 +115,4 @@ chosen; implementation is a follow-up plan on `feature/ojs-file-download-auth`.
   - Base: `dev` at `940ebdc`
   - Worktree: `.worktrees/000-submission-file-downloads`
   - PR: pending
+- **2026-12-16T18:47:05-08:00** — Fixes 1-3 done: download_files treats a 200 whose body is an OJS JSON error, or JSON/HTML when the file's mimetype is not, as a failure (skipped.json, status 200, nothing written); run_download deletes and retries refusal stubs an earlier run recorded in manifest.json, and ends with a warning counting files not downloaded; README and CHANGELOG document the OJS 3.3 limitation. Checks at this commit: pytest 319 passed (95% coverage), ruff check and format, pyrefly 0 errors.
