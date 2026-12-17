@@ -5,7 +5,7 @@ status: active
 branch: feature/ojs-file-download-auth
 created: 2026-06-08T22:33:49-07:00
 concluded:
-pr:
+pr: https://github.com/gitronald/ojs/pull/71
 ---
 
 # Investigate submission file binary download
@@ -122,3 +122,4 @@ chosen; implementation is a follow-up plan on `feature/ojs-file-download-auth`.
     - Session flow (inferred from source, no PKP doc found): log in (CSRF token on the sign-in POST only), then GET the grid url with the session cookie. downloadFile authorizes by the session user's role and stage assignment on the submission, so an editorial manager without a stage assignment may still be refused files in some stages; to be confirmed against the instance.
     - Public galleys: ArticleHandler parses article/download/{submission}/{galley}/{fileId?}; the galley segment matches the galley's URL path or its id, and the optional fileId serves the galley's file or a dependent file. Galley ids come from publications[].galleys[] in the submission's REST record. Served only when the article is published.
     - 3.4 and 3.5 do not add token download; upgrading this instance to either would not fix it.
+- **2026-12-16T18:47:28-08:00** — PR opened: https://github.com/gitronald/ojs/pull/71
