@@ -14,6 +14,7 @@ OJS distinguishes two axes that both matter when downloading:
   (its own ``fileId``), so we download and track them individually.
 """
 
+import json
 import logging
 import re
 from collections.abc import Callable, Iterable, Iterator
@@ -62,6 +63,15 @@ STAGE_GROUPS: dict[str, list[int] | None] = {
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
+# Content types OJS answers with when it refuses a download with a 200: a JSON
+# error envelope from the grid handler, or an HTML page (the login form) when no
+# session is established. A file whose own mimetype is one of these is kept.
+_REFUSAL_CONTENT_TYPES = ("application/json", "text/html")
+
+# A stub written by a run before refusals were detected is a few dozen bytes; no
+# file this large is read back to test whether it is one.
+_STUB_MAX_BYTES = 4096
+
 
 def stage_label(file_stage: Any) -> str:
     """Human-readable directory name for a `fileStage` id (falls back gracefully)."""
@@ -84,6 +94,92 @@ def _safe_name(name: str | None) -> str:
     return cleaned or "file"
 
 
+def _media_type(value: Any) -> str:
+    """The bare, lowercased media type of a content type (parameters dropped)."""
+    return str(value or "").split(";")[0].strip().lower()
+
+
+def ojs_error_message(content: bytes) -> str | None:
+    """The message of an OJS JSON error reply, or None when ``content`` is not one.
+
+    Recognizes the grid handler's ``{"status": false, "content": ...}`` envelope
+    and the REST API's ``{"error": ..., "errorMessage": ...}`` shape. An envelope
+    with no message text yields a generic one, so a refusal is never mistaken
+    for a file.
+    """
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("status") is False:
+        return str(data.get("content") or "").strip() or "status false"
+    if "error" in data and ("errorMessage" in data or len(data) == 1):
+        return str(data.get("errorMessage") or data["error"]).strip() or "error"
+    return None
+
+
+def refusal_reason(
+    content: bytes, content_type: str | None, expected_mimetype: str | None
+) -> str | None:
+    """Why a ``200`` response is not the file's bytes, or None when it is.
+
+    OJS refuses some downloads with a ``200`` whose body is a JSON error or an
+    HTML page rather than a ``403``. A JSON reply that is an OJS error envelope
+    is a refusal whatever the file's type. Otherwise a JSON or HTML reply is a
+    refusal only when the file's own ``mimetype`` differs, so an HTML galley or
+    an uploaded JSON file still downloads.
+    """
+    got = _media_type(content_type)
+    if got not in _REFUSAL_CONTENT_TYPES:
+        return None
+    if got == "application/json" and (message := ojs_error_message(content)):
+        return f"OJS refused the download: {message}"
+    expected = _media_type(expected_mimetype)
+    if got == expected:
+        return None
+    return f"got {got}, expected {expected or 'the file'}"
+
+
+def is_refusal_stub(path: Path) -> bool:
+    """True if ``path`` holds an OJS JSON error reply written in place of a file.
+
+    Runs before refusals were detected wrote these stubs under the file's own
+    name and recorded them in the manifest; ``run_download`` uses this to find
+    and drop them so the files are fetched again.
+    """
+    try:
+        if path.stat().st_size > _STUB_MAX_BYTES:
+            return False
+        return ojs_error_message(path.read_bytes()) is not None
+    except OSError:
+        return False
+
+
+def drop_refusal_stubs(
+    manifest: list[dict[str, Any]], dest_dir: Path
+) -> tuple[list[dict[str, Any]], int]:
+    """Remove refusal stubs, and their records, left by earlier runs.
+
+    Returns the manifest without the records whose file is an OJS error reply
+    (:func:`is_refusal_stub`), and how many were dropped. Each stub file is
+    deleted, so the next download fetches that file again. Only paths inside
+    ``dest_dir`` are read or deleted.
+    """
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    for record in manifest:
+        rel = record.get("path")
+        path = dest_dir / str(rel) if rel else None
+        if path is not None and _is_within(dest_dir, path) and is_refusal_stub(path):
+            path.unlink(missing_ok=True)
+            dropped += 1
+            continue
+        kept.append(record)
+    return kept, dropped
+
+
 def download_targets(
     file: dict[str, Any], *, include_revisions: bool = True
 ) -> Iterator[dict[str, Any]]:
@@ -103,7 +199,7 @@ def download_targets(
 
     seen: set[Any] = set()
 
-    def _record(file_id: Any, url: Any) -> dict[str, Any] | None:
+    def _record(file_id: Any, url: Any, mimetype: Any) -> dict[str, Any] | None:
         if not file_id or not url or file_id in seen:
             return None
         seen.add(file_id)
@@ -115,17 +211,23 @@ def download_targets(
             "stage": stage,
             "review_round_id": review_round_id(file),
             "url": url,
+            "mimetype": mimetype,
             "filename": f"{file_id}_{base_name}",
         }
 
     # The current file, then (optionally) each prior revision. _record dedupes
     # by fileId and drops anything without a url/fileId.
-    candidates = [(file.get("fileId"), file.get("url"))]
+    # A revision without its own mimetype is taken to share the current file's.
+    mimetype = file.get("mimetype")
+    candidates = [(file.get("fileId"), file.get("url"), mimetype)]
     if include_revisions:
         revisions = file.get("revisions") or []
-        candidates += [(r.get("fileId"), r.get("url")) for r in revisions]
-    for file_id, url in candidates:
-        if record := _record(file_id, url):
+        candidates += [
+            (r.get("fileId"), r.get("url"), r.get("mimetype") or mimetype)
+            for r in revisions
+        ]
+    for file_id, url, file_mimetype in candidates:
+        if record := _record(file_id, url, file_mimetype):
             yield record
 
 
@@ -145,6 +247,21 @@ def _is_within(base: Path, candidate: Path) -> bool:
         return candidate.resolve().is_relative_to(base.resolve())
     except OSError:
         return False
+
+
+def _failure(target: dict[str, Any], status: Any, reason: Any) -> dict[str, Any]:
+    """The skip-log record for a target the server would not serve."""
+    return {
+        "file_id": target["file_id"],
+        "submission_id": target["submission_id"],
+        "submission_file_id": target["submission_file_id"],
+        "file_stage": target["file_stage"],
+        "stage": target["stage"],
+        "review_round_id": target["review_round_id"],
+        "url": target["url"],
+        "status": status,
+        "reason": reason,
+    }
 
 
 def download_files(
@@ -171,10 +288,12 @@ def download_files(
     manifest incrementally, so a mid-batch error that propagates out cannot lose
     the record of files already written to disk.
 
-    ``failed_records`` is one record per artifact the API would not serve
-    (``403``/``404`` -- a stage the key cannot view, or a removed file), carrying
-    the HTTP ``status``/``reason`` so the caller can persist a skip log. Other
-    statuses are unexpected and propagate.
+    ``failed_records`` is one record per artifact the API would not serve, carrying
+    the HTTP ``status``/``reason`` so the caller can persist a skip log: a
+    ``403``/``404`` (a stage the key cannot view, or a removed file), or a ``200``
+    that :func:`refusal_reason` reads as a refusal (an OJS JSON error, an HTML
+    page), which is never written to disk. Other statuses are unexpected and
+    propagate.
     """
     downloaded = downloaded or {}
     new_records: list[dict[str, Any]] = []
@@ -213,26 +332,26 @@ def download_files(
                     # or a file that has since been removed). Record it and keep
                     # going rather than aborting the whole run; other statuses
                     # are unexpected and propagate.
-                    if e.status_code in SKIP_STATUSES:
-                        failed_records.append(
-                            {
-                                "file_id": file_id,
-                                "submission_id": target["submission_id"],
-                                "submission_file_id": target["submission_file_id"],
-                                "file_stage": target["file_stage"],
-                                "stage": target["stage"],
-                                "review_round_id": target["review_round_id"],
-                                "url": target["url"],
-                                "status": e.status_code,
-                                "reason": e.reason,
-                            }
-                        )
-                        logger.info(
-                            f"  Skipping file {file_id}: {e.status_code} {e.reason}"
-                        )
-                        continue
-                    raise
+                    if e.status_code not in SKIP_STATUSES:
+                        raise
+                    failed_records.append(_failure(target, e.status_code, e.reason))
+                    logger.info(
+                        f"  Skipping file {file_id}: {e.status_code} {e.reason}"
+                    )
+                    continue
                 content = response.content
+                # A refusal that arrives as a 200 (an OJS JSON error, a login
+                # page) is a failure like a 403: recorded, and never written
+                # under the file's name.
+                reason = refusal_reason(
+                    content, response.headers.get("content-type"), target["mimetype"]
+                )
+                if reason is not None:
+                    failed_records.append(
+                        _failure(target, response.status_code, reason)
+                    )
+                    logger.info(f"  Skipping file {file_id}: {reason}")
+                    continue
                 # `bytes` below is this in-memory response length.
                 size = len(content)
                 # Atomic, so an interrupted write never leaves a truncated file
@@ -272,5 +391,5 @@ def download_files(
     if skipped:
         logger.info(f"  Skipped {skipped} already-downloaded files")
     if failed_records:
-        logger.info(f"  Skipped {len(failed_records)} inaccessible files (403/404)")
+        logger.info(f"  Skipped {len(failed_records)} files the server would not serve")
     return new_records, failed_records
