@@ -202,6 +202,22 @@ def init(
     print(f"Wrote {env_path}")
 
 
+@app.command("login")
+def login(
+    timeout: int = typer.Option(
+        300, "--timeout", min=1, help="Seconds to wait for the sign-in."
+    ),
+) -> None:
+    """Sign in to the OJS website in a browser window and save the session."""
+    from ojs.website.session import browser_login
+
+    try:
+        path = browser_login(timeout=timeout)
+    except OjsError as e:
+        raise _fail(e) from e
+    print(f"Signed in. Saved the session to {path}")
+
+
 @articles_app.command("schema")
 def articles_schema() -> None:
     """Generate schema documentation for article tables."""
