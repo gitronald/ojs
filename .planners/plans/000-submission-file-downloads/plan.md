@@ -1,7 +1,7 @@
 ---
 id: 0
 slug: submission-file-downloads
-status: draft
+status: active
 branch: feature/ojs-file-download-auth
 created: 2026-06-08T22:33:49-07:00
 concluded:
@@ -107,3 +107,11 @@ Record findings here before choosing an option.
 Implementing the chosen retrieval strategy. This plan ends when the
 misleading-behavior fixes are done, the research is captured, and an option is
 chosen; implementation is a follow-up plan on `feature/ojs-file-download-auth`.
+
+## Log
+
+- **2026-12-16T18:44:04-08:00** — Activated.
+  - Branch: `feature/ojs-file-download-auth`
+  - Base: `dev` at `940ebdc`
+  - Worktree: `.worktrees/000-submission-file-downloads`
+  - PR: pending

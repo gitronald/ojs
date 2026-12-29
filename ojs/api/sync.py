@@ -51,28 +51,44 @@ def _empty_state() -> dict[str, Any]:
     }
 
 
+def read_sync_state(path: Path) -> dict[str, Any] | None:
+    """Read the sync state at ``path``; ``None`` when it is absent or unreadable.
+
+    A state file written before ``stats_last_sync`` existed (the key is absent)
+    gets it backfilled from ``last_sync``, the best record of when statistics
+    were last fetched. A file with the key present, null included, is left as
+    it is: null means the statistics were never fetched.
+    """
+    if not path.exists():
+        return None
+    try:
+        state = json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    state.setdefault("last_sync", None)
+    state.setdefault("stats_last_sync", state["last_sync"])
+    state.setdefault("submission_modified", {})
+    state.setdefault("files_modified", {})
+    return state
+
+
 def load_sync_state(path: Path) -> dict[str, Any]:
     """Load the incremental sync state, or an empty default if absent/unreadable.
 
     The state holds ``last_sync`` (ISO wall-clock of the last successful fetch),
     ``stats_last_sync`` (wall-clock of the last *successful stats* fetch, the
-    anchor for the rolling view-stats window), and ``submission_modified``
+    anchor for the rolling view-stats window; ``None`` when the statistics were
+    never fetched), and ``submission_modified``
     (submission_id -> ``dateLastActivity`` high-water mark, used to early-stop and
     skip-unchanged), and ``files_modified`` (the same map as of the last run that
     fetched file metadata). A missing or corrupt file yields an empty state so a first
-    run falls back to a full pull rather than crashing.
+    run falls back to a full pull rather than crashing. Use
+    :func:`read_sync_state` to tell an unreadable file from an absent one.
     """
-    if not path.exists():
-        return _empty_state()
-    try:
-        state = json.loads(path.read_text())
-    except (json.JSONDecodeError, OSError):
-        return _empty_state()
-    state.setdefault("last_sync", None)
-    state.setdefault("stats_last_sync", None)
-    state.setdefault("submission_modified", {})
-    state.setdefault("files_modified", {})
-    return state
+    state = read_sync_state(path)
+    return _empty_state() if state is None else state
 
 
 def save_sync_state(path: Path, state: dict[str, Any]) -> None:
@@ -123,10 +139,13 @@ def stats_window_start(
     view counts accrue by calendar time, so the window must cover everything since
     stats last succeeded. Anchoring on a stats-specific mark means a run that
     skipped or failed stats does not advance the window past the days it missed.
-    Falls back to ``last_sync`` for state files written before this field existed.
-    Returns ``None`` when there is no prior mark, forcing a full timeline pull.
+    Returns ``None`` when ``stats_last_sync`` is null or absent, meaning the
+    statistics were never fetched (a first fetch whose statistics failed, was
+    refused, or ran with ``--no-stats``), which forces a full timeline pull.
+    State files written before the key existed are backfilled from
+    ``last_sync`` when loaded (:func:`read_sync_state`), not here.
     """
-    last = state.get("stats_last_sync") or state.get("last_sync")
+    last = state.get("stats_last_sync")
     if not last:
         return None
     return (datetime.fromisoformat(last) - buffer).date().isoformat()
