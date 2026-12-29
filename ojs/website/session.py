@@ -1,38 +1,39 @@
 """A website session opened by a person in a browser, saved for later requests.
 
 Some OJS sites put a CAPTCHA on the login form, which the scripted sign-in in
-:mod:`ojs.website.reports` cannot answer. :func:`browser_login` opens a browser
-window on the login page with the configured username and password filled in,
-and leaves the rest (any CAPTCHA, and pressing Login) to the person. Once they
-are signed in it saves the site's cookies, and :func:`ojs.website.reports.login`
-uses them until OJS ends the session.
+:mod:`ojs.website.reports` cannot answer. :func:`browser_login` opens an ordinary
+Chrome window on the login page, with a profile of its own, and the person signs
+in and closes it. Nothing drives that window: a check that scores the browser
+(reCAPTCHA v3) refuses one under automation, and it is the person it should be
+judging. Once the window is closed the site's cookies are read from the profile
+and saved, and :func:`ojs.website.reports.login` uses them until OJS ends the
+session.
 
 The User-Agent is saved with the cookies because OJS ties a session to the one
 it was opened with, and ends the session when a request sends another.
 
 The file is a credential: whoever holds it is signed in as that account. It is
 written readable by its owner only, holds the OJS site's cookies and no others,
-and never holds the password.
+and never holds the password. The Chrome profile beside it holds the same session.
 """
 
+import importlib.util
 import json
 import logging
 import os
-import time
+import shutil
+import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.cookiejar import Cookie
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
 from ojs.errors import ConfigError, OjsError
 from ojs.fsutil import write_bytes_atomic
-
-if TYPE_CHECKING:
-    from playwright.sync_api import Browser, Page, Playwright
 
 __all__ = [
     "DEFAULT_SESSION_PATH",
@@ -48,12 +49,19 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SESSION_PATH = "~/.config/ojs/session.json"
 
-# Milliseconds between looks at the window.
-_POLL_MS = 500
+# Where Chrome or Chromium is looked for: commands on PATH, then macOS apps.
+_BROWSERS = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+)
 
 
 class LoginWindowError(OjsError):
-    """The login window closed, or timed out, before anyone signed in."""
+    """The login window closed, or timed out, with nobody signed in."""
 
 
 @dataclass(frozen=True)
@@ -171,111 +179,105 @@ def _is_signed_in(session: SavedSession) -> bool:
             return False
 
 
-def _launch(playwright: "Playwright") -> "Browser":
-    """Open a visible window in the installed Chrome, else Playwright's Chromium."""
-    from playwright.sync_api import Error
+def _find_browser() -> str:
+    """The installed Chrome or Chromium."""
+    for name in _BROWSERS:
+        found = shutil.which(name)
+        if found:
+            return found
+    raise ConfigError("signing in through a browser needs Chrome or Chromium.")
+
+
+def _profile_dir() -> Path:
+    """The login window's Chrome profile, beside the session file."""
+    return session_path().with_name("chrome-profile")
+
+
+def _open_window(browser: str, profile: Path, url: str, timeout: float) -> None:
+    """Open ``url`` in a plain browser window and wait for it to be closed.
+
+    A window still open after ``timeout`` seconds is closed.
+    """
+    process = subprocess.Popen(
+        [
+            browser,
+            f"--user-data-dir={profile}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            # What Playwright reads the profile with; a desktop keyring would
+            # leave the cookies unreadable to it.
+            "--password-store=basic",
+            url,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        logger.info("Time is up; closing the window.")
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=30)
+
+
+def _read_profile(browser: str, profile: Path, base_url: str) -> SavedSession:
+    """The site's cookies in a closed window's profile, and its User-Agent."""
+    from playwright.sync_api import Error, sync_playwright
 
     try:
-        return playwright.chromium.launch(channel="chrome", headless=False)
-    except Error:
-        pass
-    try:
-        return playwright.chromium.launch(headless=False)
+        with sync_playwright() as playwright:
+            context = playwright.chromium.launch_persistent_context(
+                profile, executable_path=browser, headless=True
+            )
+            try:
+                cookies = [dict(c) for c in context.cookies(base_url)]
+                agent = str(context.new_page().evaluate("navigator.userAgent"))
+            finally:
+                context.close()
     except Error as e:
-        raise ConfigError(
-            "could not open a browser window: this needs a display, and Chrome or "
-            '"playwright install chromium".'
+        raise LoginWindowError(
+            f"could not read the login window's profile: {e.message}"
         ) from e
-
-
-def _fill(page: "Page", username: str, password: str) -> None:
-    """Fill in the visible login form, and leave submitting it to the person."""
-    form = page.locator("form:visible").filter(
-        has=page.locator("input[name=password]:visible")
-    )
-    if not form.count():
-        return
-    if username:
-        form.first.locator("input[name=username]").fill(username)
-    if password:
-        form.first.locator("input[name=password]").fill(password)
-    # Without "Keep me logged in" OJS ends the session after a day's idleness.
-    remember = form.first.locator("input[name=remember]")
-    if remember.count():
-        remember.first.check()
-
-
-def _wait_for_sign_in(page: "Page", base_url: str, timeout: float) -> SavedSession:
-    """Watch the window until its session is signed in, and return the session."""
-    user_agent = str(page.evaluate("navigator.userAgent"))
-    login_url = f"{base_url}/login"
-    checked = ""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        page.wait_for_timeout(_POLL_MS)
-        url = page.url
-        # Still on the form (or its error page), or a page already looked at.
-        if url == checked or url.startswith(login_url) or _site(url) != _site(base_url):
-            continue
-        checked = url
-        session = SavedSession(
-            base_url=base_url,
-            user_agent=user_agent,
-            cookies=[dict(c) for c in page.context.cookies(base_url)],
-            saved_at=datetime.now(UTC).isoformat(timespec="seconds"),
-        )
-        if _is_signed_in(session):
-            return session
-    raise LoginWindowError(
-        f"no sign-in after {timeout:.0f} seconds; nothing was saved."
+    return SavedSession(
+        base_url=base_url,
+        # The same browser names itself differently with no window.
+        user_agent=agent.replace("HeadlessChrome", "Chrome"),
+        cookies=cookies,
+        saved_at=datetime.now(UTC).isoformat(timespec="seconds"),
     )
 
 
-def browser_login(
-    *,
-    base_url: str | None = None,
-    username: str | None = None,
-    password: str | None = None,
-    timeout: float = 300,
-) -> Path:
+def browser_login(*, base_url: str | None = None, timeout: float = 300) -> Path:
     """Open a window for a person to sign in, save the session, return its path.
 
-    ``None`` arguments are read from the environment. The username and password
-    are optional: whichever is missing is left for the person to type.
+    ``base_url`` is read from ``OJS_BASE_URL`` when it is not given.
 
     Raises:
-        ConfigError: no base URL, no Playwright, or no browser window.
-        LoginWindowError: the window closed or timed out before a sign-in.
+        ConfigError: no base URL, no Playwright, or no Chrome.
+        LoginWindowError: the window closed or timed out without a sign-in.
     """
     base_url = (base_url or os.environ.get("OJS_BASE_URL") or "").rstrip("/")
-    username = username or os.environ.get("OJS_USERNAME") or ""
-    password = password or os.environ.get("OJS_PASSWORD") or ""
     if not base_url:
         raise ConfigError("OJS_BASE_URL must be set to sign in.")
-    try:
-        from playwright.sync_api import Error, sync_playwright
-    except ImportError as e:
+    if importlib.util.find_spec("playwright") is None:
         raise ConfigError(
             'signing in through a browser needs Playwright: install "ojs[browser]".'
-        ) from e
+        )
+    browser = _find_browser()
+    profile = _profile_dir()
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    with sync_playwright() as playwright:
-        browser = _launch(playwright)
-        page = browser.new_page()
-        try:
-            page.goto(f"{base_url}/login")
-            _fill(page, username, password)
-            logger.info(
-                "A browser window is open on the OJS login page. Complete any "
-                f"check it shows and press Login (waiting {timeout:.0f} seconds)."
-            )
-            session = _wait_for_sign_in(page, base_url, timeout)
-        except Error as e:
-            if browser.is_connected() and not page.is_closed():
-                raise LoginWindowError(f"the login page failed: {e.message}") from e
-            raise LoginWindowError(
-                "the window was closed before a sign-in; nothing was saved."
-            ) from e
-        finally:
-            browser.close()
+    logger.info(
+        'A browser window is open on the OJS login page. Sign in with "Keep me '
+        f'logged in" ticked, then close the window (waiting {timeout:.0f} seconds).'
+    )
+    _open_window(browser, profile, f"{base_url}/login", timeout)
+    session = _read_profile(browser, profile, base_url)
+    if not _is_signed_in(session):
+        raise LoginWindowError(
+            "the window closed without a lasting sign-in; nothing was saved. "
+            'Tick "Keep me logged in" when signing in.'
+        )
     return save_session(session)

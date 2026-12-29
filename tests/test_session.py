@@ -2,6 +2,7 @@
 
 import json
 import stat
+import time
 
 import httpx
 import pytest
@@ -124,55 +125,50 @@ def test_login_refused_without_a_saved_session_does_not_mention_one():
     assert "saved session" not in str(caught.value)
 
 
-class _Context:
-    def cookies(self, url: str) -> list[dict]:
-        assert url == BASE
-        return _saved().cookies
-
-
-class _Page:
-    """A window whose address moves through ``urls``, one step a poll."""
-
-    context = _Context()
-
-    def __init__(self, urls: list[str]) -> None:
-        self.urls = urls
-        self.url = f"{BASE}/login"
-
-    def evaluate(self, _script: str) -> str:
-        return AGENT
-
-    def wait_for_timeout(self, _ms: int) -> None:
-        if self.urls:
-            self.url = self.urls.pop(0)
-
-
-def test_wait_checks_each_page_once_and_ignores_the_form(monkeypatch):
-    checks: list[SavedSession] = []
-
-    def signed_in(candidate: SavedSession) -> bool:
-        checks.append(candidate)
-        return len(checks) == 2
-
-    monkeypatch.setattr(session, "_is_signed_in", signed_in)
-    register = f"{BASE}/user/register"
-    page = _Page(
-        [
-            f"{BASE}/login/signIn",
-            "https://elsewhere.example/x",
-            register,
-            register,
-            f"{BASE}/submissions",
-        ]
+def _window(monkeypatch, *, value: str = "good") -> list[str]:
+    """Stand in for the window and its profile; returns the addresses opened."""
+    opened: list[str] = []
+    monkeypatch.setattr(session, "_find_browser", lambda: "chrome")
+    monkeypatch.setattr(
+        session, "_open_window", lambda _b, _p, url, _t: opened.append(url)
     )
-    found = session._wait_for_sign_in(page, BASE, 60)  # pyrefly: ignore[bad-argument-type]
-    assert len(checks) == 2
-    assert found.cookies == _saved().cookies and found.user_agent == AGENT
+    monkeypatch.setattr(session, "_read_profile", lambda *_: _saved(value=value))
+    monkeypatch.setattr(
+        session, "_is_signed_in", lambda s: s.cookies[0]["value"] == "good"
+    )
+    return opened
 
 
-def test_wait_gives_up_at_the_timeout():
-    with pytest.raises(session.LoginWindowError, match="nothing was saved"):
-        session._wait_for_sign_in(_Page([]), BASE, 0)  # pyrefly: ignore[bad-argument-type]
+def test_browser_login_saves_a_working_session(monkeypatch):
+    opened = _window(monkeypatch)
+    assert session.browser_login(base_url=BASE + "/") == session_path()
+    assert opened == [f"{BASE}/login"]
+    assert load_session(BASE) == _saved()
+    profile = session_path().with_name("chrome-profile")
+    assert stat.S_IMODE(profile.stat().st_mode) == 0o700
+
+
+def test_browser_login_without_a_sign_in_keeps_the_earlier_session(monkeypatch):
+    save_session(_saved())
+    _window(monkeypatch, value="stale")
+    with pytest.raises(session.LoginWindowError, match="Keep me logged in"):
+        session.browser_login(base_url=BASE)
+    assert load_session(BASE) == _saved()
+
+
+def test_browser_login_needs_a_browser(monkeypatch):
+    monkeypatch.setattr(session.shutil, "which", lambda _name: None)
+    with pytest.raises(ConfigError, match="Chrome"):
+        session.browser_login(base_url=BASE)
+
+
+def test_open_window_closes_a_window_left_open(tmp_path):
+    script = tmp_path / "browser"
+    script.write_text("#!/bin/sh\nexec sleep 60\n")
+    script.chmod(0o755)
+    start = time.monotonic()
+    session._open_window(str(script), tmp_path, BASE, 0.2)
+    assert time.monotonic() - start < 10
 
 
 def test_is_signed_in_asks_with_the_session(monkeypatch):

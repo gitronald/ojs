@@ -174,12 +174,11 @@ retried, so a wrong password is sent once.
 ### Website login through a browser
 
 Some OJS sites put a CAPTCHA on the login form, which refuses the scripted login
-above. `ojs login` opens a browser window on the login page instead, with
-`OJS_USERNAME` and `OJS_PASSWORD` filled in when they are set. Complete any check it
-shows and press Login:
+above. `ojs login` opens an ordinary Chrome or Chromium window on the login page
+instead. Sign in with "Keep me logged in" ticked, then close the window:
 
 ```bash
-uv add "ojs[browser]"       # adds Playwright, which only this command needs
+uv add "ojs[browser]"       # adds Playwright, which reads the closed window's cookies
 ojs login                   # waits up to 300 seconds; --timeout changes it
 ```
 
@@ -187,8 +186,9 @@ It saves the site's cookies and the browser's User-Agent, and the website `fetch
 commands use them from then on without sending the password. When OJS ends the
 session, a fetch tries the login form again, and its error says to run `ojs login`.
 
-The session file signs its holder in as that account. It is written with `0600`
-permissions; keep it out of version control and synced folders.
+The session file, and the window's own profile in `chrome-profile` beside it, sign
+their holder in as that account. Both are readable by their owner only; keep them out
+of version control and synced folders.
 
 ### Article view stats
 

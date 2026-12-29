@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `ojs login` opens a browser window for a person to sign in to the OJS website, for a site whose login form has a CAPTCHA, and saves the session to `~/.config/ojs/session.json` (`OJS_SESSION_PATH`). `ojs.website.reports.login`, and with it `ojs articles fetch` and `ojs reviews fetch`, uses the saved session while OJS accepts it. Needs the new `browser` extra (Playwright).
+- `ojs login` opens an ordinary Chrome window for a person to sign in to the OJS website, for a site whose login form has a CAPTCHA, and saves the session to `~/.config/ojs/session.json` (`OJS_SESSION_PATH`). `ojs.website.reports.login`, and with it `ojs articles fetch` and `ojs reviews fetch`, uses the saved session while OJS accepts it. Needs Chrome or Chromium, and the new `browser` extra (Playwright), which reads the cookies once the window is closed.
 - `ojs --version` and `ojs -V` print `ojs <version>` on one plain line and exit, before any other option or command is read.
 - `ojs api stats` and `ojs.api.run.run_stats` fetch the view statistics alone, for a fetch whose statistics failed or were left out. The timelines are fetched from the window the sync state gives (or from `--since`) and merged in, or from the beginning with `--full`; a success moves only `stats_last_sync` in the sync state, except a run with `--until`, which leaves it. A state file that cannot be read is left alone, with a warning.
 - `FetchResult.stats_error` holds the `HttpError` that kept the statistics from being fetched, a 403 or 404 refusal included.
