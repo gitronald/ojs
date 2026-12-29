@@ -29,6 +29,7 @@ ojs/
 ├── website/            # Website CSV-export pipelines
 │   ├── run.py          # run_report_fetch / run_norm entry points
 │   ├── reports.py      # Authenticated report-CSV fetch (OJS login + download)
+│   ├── session.py      # `ojs login`: browser sign-in and the saved session
 │   ├── articles/       # Wide CSV → submissions, authors, editors, decisions
 │   │   ├── normalize.py    # Unpivot the wide CSV into the four tables
 │   │   └── schemas.py      # Submissions/Authors/Editors/Decisions schemas
@@ -105,6 +106,7 @@ precedence): `~/.config/ojs/.env` by default, or the file named by
 | `OJS_API_KEY` | (required for `api`) | OJS API token |
 | `OJS_USERNAME` | (required for website `fetch`) | Editorial-manager login username |
 | `OJS_PASSWORD` | (required for website `fetch`) | Password for that account |
+| `OJS_SESSION_PATH` | `~/.config/ojs/session.json` | Where `ojs login` saves the website session |
 | `OJS_REVIEWS_REPORT_URL` | (required for `reviews fetch`) | Review Report export URL (absolute, or a path relative to `OJS_BASE_URL`) |
 | `OJS_ARTICLES_REPORT_URL` | (required for `articles fetch`) | Articles Report export URL (absolute, or a path relative to `OJS_BASE_URL`) |
 | `OJS_DOWNLOADS_DIR` | `data/ojs-website` | Website CSV exports + normalized output |
@@ -168,6 +170,25 @@ A transient failure of the login or the download (a 429, a 5xx, a timeout, a ref
 connection) is retried as the API requests are: three attempts, waiting 2 then 4
 seconds, each one logging in again on a new session. A refused sign-in is never
 retried, so a wrong password is sent once.
+
+### Website login through a browser
+
+Some OJS sites put a CAPTCHA on the login form, which refuses the scripted login
+above. `ojs login` opens an ordinary Chrome or Chromium window on the login page
+instead. Sign in with "Keep me logged in" ticked, then close the window:
+
+```bash
+uv add "ojs[browser]"       # adds Playwright, which reads the closed window's cookies
+ojs login                   # waits up to 300 seconds; --timeout changes it
+```
+
+It saves the site's cookies and the browser's User-Agent, and the website `fetch`
+commands use them from then on without sending the password. When OJS ends the
+session, a fetch tries the login form again, and its error says to run `ojs login`.
+
+The session file, and the window's own profile in `chrome-profile` beside it, sign
+their holder in as that account. Both are readable by their owner only; keep them out
+of version control and synced folders.
 
 ### Article view stats
 
