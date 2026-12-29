@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
 ### Added
 
 - `ojs login` opens an ordinary Chrome window for a person to sign in to the OJS website, for a site whose login form has a CAPTCHA, and saves the session to `~/.config/ojs/session.json` (`OJS_SESSION_PATH`). `ojs.website.reports.login`, and with it `ojs articles fetch` and `ojs reviews fetch`, uses the saved session while OJS accepts it. Needs Chrome or Chromium, and the new `browser` extra (Playwright), which reads the cookies once the window is closed.
