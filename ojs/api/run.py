@@ -805,6 +805,16 @@ def run_download(
     manifest: list[dict[str, Any]] = (
         json.loads(manifest_path.read_text()) if manifest_path.exists() else []
     )
+    # Runs before refusals were detected wrote OJS error replies under the
+    # files' names and recorded them as downloaded. Drop them so those files are
+    # fetched again, and fail into skipped.json if they are still refused.
+    manifest, stubs = api_files.drop_refusal_stubs(manifest, artifacts_dir)
+    if stubs:
+        write_json(manifest_path, manifest)
+        logger.warning(
+            f"WARNING: removed {stubs} files from earlier runs that held an OJS "
+            "error reply rather than the file; retrying them"
+        )
     downloaded = {api_files.manifest_key(r): r for r in manifest}
 
     def _persist(record: dict[str, Any]) -> None:
@@ -829,10 +839,11 @@ def run_download(
         on_record=_persist,
     )
 
-    # Persist the files the API would not serve (403/404), keyed by fileId like
-    # the manifest, so the skip history survives the run instead of scrolling by.
+    # Persist the files the API would not serve (a 403/404, or a refusal sent
+    # with a 200), keyed by fileId like the manifest, so the skip history
+    # survives the run instead of scrolling by.
+    skipped_path = artifacts_dir / "skipped.json"
     if failed_records:
-        skipped_path = artifacts_dir / "skipped.json"
         prior_skips = (
             json.loads(skipped_path.read_text()) if skipped_path.exists() else []
         )
@@ -840,9 +851,21 @@ def run_download(
             prior_skips, failed_records, api_files.manifest_key
         )
         write_json(skipped_path, merged_skips)
-        logger.info(f"Logged {len(failed_records)} skipped files to {skipped_path}")
 
     logger.info(f"\nDownloaded {len(new_records)} new files to {artifacts_dir}/")
+    if failed_records:
+        logger.warning(
+            f"WARNING: {len(failed_records)} files were not downloaded; "
+            f"the reasons are in {skipped_path}"
+        )
+        # A refusal sent with a 200 is OJS turning the API token away, not a
+        # missing file: say what would get past it.
+        if any(r["status"] == 200 for r in failed_records):
+            logger.warning(
+                "WARNING: OJS refused the API token for some files. OJS 3.3 serves "
+                "files that are not published only to a logged-in session; see "
+                "the README's file download section"
+            )
 
     return DownloadResult(
         files_dir=artifacts_dir,

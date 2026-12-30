@@ -2,6 +2,7 @@
 
 import logging
 import re
+from collections.abc import Mapping
 from typing import Any, Protocol
 
 import httpx
@@ -43,9 +44,14 @@ class _Response(Protocol):
     def raise_for_status(self) -> object: ...
     def json(self) -> Any: ...
 
-    # Raw bytes, used by the file downloader (`files.py`) to write artifacts.
+    # Raw bytes, status, and headers, used by the file downloader (`files.py`)
+    # to write artifacts and to tell a file from a refusal sent with a 200.
     @property
     def content(self) -> bytes: ...
+    @property
+    def status_code(self) -> int: ...
+    @property
+    def headers(self) -> Mapping[str, str]: ...
 
 
 class _HttpClient(Protocol):
