@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-30
+
+- Bring the test and release workflows, the development tooling, and the locked dependencies up to date. The tests run on httpx 0.29 and polars 2.2.
+- No runtime code changes; CLI and library behavior are unchanged.
+
 ## [0.12.0] - 2026-12-29
 
 ### Added

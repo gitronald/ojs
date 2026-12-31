@@ -1,6 +1,6 @@
 [project]
 name = "ojs"
-version = "0.12.0"
+version = "0.12.1"
 description = "Tools for working with the Open Journal Systems (OJS) API."
 authors = [
     {name = "gitronald", email = "gitronald@users.noreply.github.com"}
@@ -27,7 +27,7 @@ ojs = "ojs.cli:app"
 
 # repotemplates release stamp, set by init.sh and install-template; inert to consumers.
 [tool.repotemplates]
-version = "0.21.1"
+version = "0.22.2"
 
 [build-system]
 requires = ["hatchling"]

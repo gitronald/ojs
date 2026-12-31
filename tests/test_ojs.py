@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 import polars as pl
@@ -1044,7 +1044,7 @@ def test_fetch_submissions_orders_desc_only_when_since(monkeypatch):
 class _RecordingPubClient:
     """Records the publication-detail URLs it is asked to GET."""
 
-    fetched: list[str] = []
+    fetched: ClassVar[list[str]] = []
 
     def __init__(self, *args, **kwargs):
         pass
@@ -1453,7 +1453,7 @@ def test_download_targets_skips_missing_url_or_id_and_can_exclude_revisions():
 class _RecordingFileClient:
     """Records the file-list URLs and params it is asked to GET."""
 
-    calls: list[dict] = []
+    calls: ClassVar[list[dict]] = []
 
     def __init__(self, *args, **kwargs):
         pass
